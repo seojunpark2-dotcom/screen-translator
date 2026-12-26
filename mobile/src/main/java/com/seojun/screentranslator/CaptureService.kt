@@ -1,0 +1,546 @@
+package com.seojun.screentranslator
+
+import android.app.*
+import android.content.*
+import android.content.res.Configuration
+import android.graphics.*
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.*
+import android.view.*
+import android.widget.*
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.*
+
+fun bubbleArt(context:Context, name:String?=null):android.graphics.drawable.Drawable {
+    val file=name ?: context.getSharedPreferences("settings",0).getString("bubbleArt","default_point.png")
+    return runCatching{
+        context.assets.open("point/$file").use {
+            android.graphics.drawable.BitmapDrawable(context.resources,BitmapFactory.decodeStream(it))
+        }
+    }.getOrElse{context.getDrawable(R.drawable.ic_translate)!!}
+}
+
+class CaptureService: Service(),android.hardware.SensorEventListener {
+    private var drop:Point?=null
+    private var lastShake=0L
+    private val gestures=MotionSequence()
+    private var copying=false
+    private var tools:FloatingTools?=null
+    private var speech:android.speech.tts.TextToSpeech?=null
+    private var canSpeak=false
+    private var speechRevision=0L
+    private val dock=Runnable{
+        val params=bubbleParams
+        val view=bubble
+        if(view!=null && params!=null && !busy && menuView==null && tools==null && resultView==null && !automatic && view.visibility==View.VISIBLE){
+            view.animate().translationX((if(params.x==0)-1 else 1)*params.width*0.36f).alpha(0.5f).setDuration(210).start()
+        }
+    }
+    private fun reveal(schedule:Boolean=true){
+        main.removeCallbacks(dock)
+        bubble?.let{it.animate().cancel();it.translationX=0f;it.alpha=prefs.getInt("bubbleAlpha",90).coerceIn(25,100)/100f}
+        val seconds=listOf(0,3,5,10,20).getOrNull(prefs.getInt("dockDelay",0)) ?: 0
+        if(schedule && seconds>0)main.postDelayed(dock,seconds*1000L)
+    }
+    override fun onAccuracyChanged(sensor:android.hardware.Sensor?,accuracy:Int)=Unit
+    override fun onSensorChanged(event:android.hardware.SensorEvent){
+        val now=SystemClock.elapsedRealtime()
+        if(now-lastShake<2000 || stopped || busy || automatic || menuView!=null || selectionView!=null || tools!=null || bubble?.visibility!=View.VISIBLE)return
+        val v=event.values
+        val match=when(event.sensor.type){
+            android.hardware.Sensor.TYPE_PROXIMITY-> prefs.getBoolean("wave",false) && gestures.wave(v[0]<minOf(5f,event.sensor.maximumRange),now)
+            android.hardware.Sensor.TYPE_ACCELEROMETER-> (prefs.getBoolean("flip",false) && gestures.flip(v[2],now)) ||
+                (prefs.getBoolean("shake",false) && v[0]*v[0]+v[1]*v[1]+v[2]*v[2]>625f)
+            else->false
+        }
+        if(match){lastShake=now;action(prefs.getInt("motionAction",0))}
+    }
+    private fun action(index:Int){
+        if(stopped)return
+        drop=null
+        copying=false
+        when(index){
+            1->selectArea()
+            2->showMenu()
+            3->{automatic=!automatic;if(automatic)requestCapture() else pauseCapture(true)}
+            4->pauseCapture(true)
+            5->{pauseCapture(true);selected=null;copying=true;requestCapture()}
+            6->chatPanel()
+            7->toggleWord()
+            else->{pauseCapture(true);selected=null;requestCapture()}
+        }
+    }
+    private lateinit var windows: WindowManager
+    private lateinit var engine: TranslationEngine
+    private lateinit var prefs: android.content.SharedPreferences
+    private lateinit var worker: HandlerThread
+    private lateinit var imageHandler: Handler
+    private val main=Handler(Looper.getMainLooper())
+    private var projection: MediaProjection?=null
+    private var display: VirtualDisplay?=null
+    private var reader: ImageReader?=null
+    private var bubble: TextView?=null
+    private var bubbleParams: WindowManager.LayoutParams?=null
+    private var resultView: ResultOverlayView?=null
+    private var selectionView: View?=null
+    private var menuView: View?=null
+    private var selected: PixelRegion?=null
+    private val pending=AtomicBoolean(false)
+    private var busy=false
+    private var automatic=false
+    @Volatile private var stopped=false
+    private val session=CaptureSessionGate()
+    private var captureWidth=1
+    private var captureHeight=1
+    private var previousPixels: IntArray?=null
+    private var previousBlocks: List<TranslationBlock>?=null
+    private var previousConfig=""
+    private var lastSaved=""
+    private val screenOff=object: BroadcastReceiver() { override fun onReceive(context: Context?,intent: Intent?) { stopSelf() } }
+    private val timeout=Runnable { if(pending.getAndSet(false)) { busy=false; showBubble(); toast("화면을 가져오지 못했습니다. 캡처 권한과 보안 화면 여부를 확인하세요."); scheduleNext() } }
+    private val repeat=Runnable { if(automatic)requestCapture() }
+    private val projectionCallback=object: MediaProjection.Callback() {
+        override fun onStop() { stopSelf() }
+        override fun onCapturedContentResize(width: Int,height: Int) { if(width>0 && height>0 && !stopped) resize(width,height) }
+    }
+
+    override fun onCreate() {
+        super.onCreate(); windows=getSystemService(WindowManager::class.java)
+        prefs=getSharedPreferences("settings",MODE_PRIVATE); engine=TranslationEngine(this)
+        worker=HandlerThread("capture-pixels").also { it.start() }; imageHandler=Handler(worker.looper)
+        if(Build.VERSION.SDK_INT>=33) registerReceiver(screenOff,IntentFilter(Intent.ACTION_SCREEN_OFF),Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(screenOff,IntentFilter(Intent.ACTION_SCREEN_OFF))
+    }
+    override fun onBind(intent: Intent?): IBinder?=null
+    override fun onStartCommand(intent: Intent?,flags: Int,startId: Int): Int {
+        when(intent?.action) {
+            "stop"->{ stopSelf();return START_NOT_STICKY }
+            "pause"->{ pauseCapture(true);return START_NOT_STICKY }
+            "show"->{ showBubble();return START_NOT_STICKY }
+        }
+        if(projection!=null) return START_NOT_STICKY
+        @Suppress("DEPRECATION") val data=intent?.getParcelableExtra<Intent>("data")
+        if(data==null || intent.getIntExtra("code",0)!=Activity.RESULT_OK) { stopSelf();return START_NOT_STICKY }
+        if(!android.provider.Settings.canDrawOverlays(this)) { stopSelf();return START_NOT_STICKY }
+        try {
+            createNotification()
+            projection=getSystemService(MediaProjectionManager::class.java).getMediaProjection(Activity.RESULT_OK,data)
+            projection!!.registerCallback(projectionCallback,main)
+            val metrics=displaySize();captureWidth=metrics.first;captureHeight=metrics.second
+            val imageReader=newReader(captureWidth,captureHeight);reader=imageReader
+            display=projection!!.createVirtualDisplay("Screen translation",captureWidth,captureHeight,resources.displayMetrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,imageReader.surface,null,main)
+            if(prefs.getBoolean("shake",false)||prefs.getBoolean("flip",false)){
+                val sensors=getSystemService(android.hardware.SensorManager::class.java)
+                sensors.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)?.let{sensors.registerListener(this,it,android.hardware.SensorManager.SENSOR_DELAY_UI)}
+            }
+            if(prefs.getBoolean("wave",false)){
+                val sensors=getSystemService(android.hardware.SensorManager::class.java)
+                sensors.getDefaultSensor(android.hardware.Sensor.TYPE_PROXIMITY)?.let{sensors.registerListener(this,it,android.hardware.SensorManager.SENSOR_DELAY_UI)}
+            }
+            speech=android.speech.tts.TextToSpeech(this){canSpeak=it==android.speech.tts.TextToSpeech.SUCCESS}
+            showBubble();toast("글자 위로 드래그하여 번역하세요")
+        } catch(e: Exception) { toast("화면 번역을 시작할 수 없습니다: ${e.message}");stopSelf() }
+        return START_NOT_STICKY
+    }
+    private fun createNotification() {
+        val manager=getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("capture","화면 번역",NotificationManager.IMPORTANCE_LOW))
+        fun action(name: String)=PendingIntent.getService(this,name.hashCode(),Intent(this,CaptureService::class.java).setAction(name),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notification=Notification.Builder(this,"capture").setSmallIcon(R.drawable.ic_translate).setContentTitle("스크린번역 실행 중")
+            .setContentText("화면은 기기에서만 처리됩니다").setOngoing(true).setContentIntent(action("show"))
+            .addAction(Notification.Action.Builder(null,"일시정지",action("pause")).build())
+            .addAction(Notification.Action.Builder(null,"종료",action("stop")).build()).build()
+        if(Build.VERSION.SDK_INT>=29) startForeground(1,notification,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        else startForeground(1,notification)
+    }
+    private fun displaySize(): Pair<Int,Int> {
+        if(Build.VERSION.SDK_INT>=30) return windows.maximumWindowMetrics.bounds.let { it.width() to it.height() }
+        val metrics=android.util.DisplayMetrics();@Suppress("DEPRECATION") windows.defaultDisplay.getRealMetrics(metrics)
+        return metrics.widthPixels to metrics.heightPixels
+    }
+    private fun newReader(width: Int,height: Int): ImageReader = ImageReader.newInstance(width,height,PixelFormat.RGBA_8888,2).apply {
+        setOnImageAvailableListener({ source ->
+            val currentEpoch=session.current()
+            val frame=try { source.acquireLatestImage() } catch(_: IllegalStateException) { null } ?: return@setOnImageAvailableListener
+            if(!pending.getAndSet(false) || stopped) { frame.close();return@setOnImageAvailableListener }
+            try {
+                val plane=frame.planes[0];val padding=plane.rowStride-plane.pixelStride*frame.width
+                val padded=Bitmap.createBitmap(frame.width+padding/plane.pixelStride,frame.height,Bitmap.Config.ARGB_8888)
+                padded.copyPixelsFromBuffer(plane.buffer)
+                val cropped=Bitmap.createBitmap(padded,0,0,frame.width,frame.height)
+                if(cropped!==padded) padded.recycle()
+                val factor=min(1f,1600f/max(cropped.width,cropped.height))
+                val bitmap=if(factor<1) Bitmap.createScaledBitmap(cropped,(cropped.width*factor).toInt(),(cropped.height*factor).toInt(),true) else cropped
+                if(bitmap!==cropped) cropped.recycle()
+                main.post { if(!stopped && session.accepts(currentEpoch)) process(bitmap) else bitmap.recycle() }
+            } catch(e: Exception) { main.post { if(!stopped && session.accepts(currentEpoch)) finishFailure("화면 처리 실패: ${e.message}") } }
+            finally { frame.close() }
+        },imageHandler)
+    }
+    private fun resize(width: Int,height: Int) {
+        if(width==captureWidth && height==captureHeight) return
+        val hadArea=selected!=null || selectionView!=null
+        val resumeAll=session.repeatAfterResize(automatic,hadArea)
+        pauseCapture(true)
+        selected=null
+        automatic=resumeAll
+        if(hadArea)toast("화면 크기가 바뀌어 영역 번역을 중지했습니다. 영역을 다시 선택해 주세요.")
+        removeResults();removeSelection()
+        captureWidth=width;captureHeight=height
+        try {
+            val old=reader;val next=newReader(width,height);reader=next
+            display?.resize(width,height,resources.displayMetrics.densityDpi);display?.surface=next.surface
+            imageHandler.post { old?.close() }
+            bubbleParams?.let { p->p.x=p.x.coerceIn(0,max(0,width-p.width));p.y=p.y.coerceIn(0,max(0,height-p.height));bubble?.let { windows.updateViewLayout(it,p) } }
+            showBubble();scheduleNext()
+        } catch(e: Exception) { toast("화면 크기가 변경되었습니다. 화면 번역을 다시 시작하세요.");stopSelf() }
+    }
+    override fun onConfigurationChanged(config: Configuration) { super.onConfigurationChanged(config); if(Build.VERSION.SDK_INT<34) displaySize().let { resize(it.first,it.second) } }
+    private fun dp(value: Int)=(value*resources.displayMetrics.density).toInt()
+    private fun params(width: Int,height: Int,touchable: Boolean=true)=WindowManager.LayoutParams(width,height,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            (if(touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),PixelFormat.TRANSLUCENT).apply {
+        gravity=Gravity.TOP or Gravity.LEFT
+        // Android 12+ blocks touches through an untrusted overlay above the obscuring limit.
+        if(!touchable) alpha=if(Build.VERSION.SDK_INT>=31) min(0.75f,getSystemService(android.hardware.input.InputManager::class.java).maximumObscuringOpacityForTouch) else 0.75f
+        if(Build.VERSION.SDK_INT>=28) layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+    }
+    private fun showBubble() {
+        if(stopped || projection==null) return
+        bubble?.let { it.visibility=View.VISIBLE;it.text=if(busy) "…" else "";reveal();return }
+        val size=dp(prefs.getInt("bubbleSize",56).coerceIn(40,88))
+        val view=TextView(this).apply {
+            text="";textSize=23f;gravity=Gravity.CENTER;setTextColor(Color.WHITE)
+            background=bubbleArt(this@CaptureService)
+            alpha=prefs.getInt("bubbleAlpha",90).coerceIn(25,100)/100f;contentDescription="화면 번역 플로팅 버튼"
+        }
+        val p=params(size,size).apply { x=prefs.getInt("bubbleX",0).coerceIn(0,max(0,captureWidth-size));y=prefs.getInt("bubbleY",dp(180)).coerceIn(0,max(0,captureHeight-size)) }
+        val gestures=GestureDetector(this,object: GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent)=true
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean { action(prefs.getInt("tap",2));return true }
+            override fun onDoubleTap(e: MotionEvent): Boolean { action(prefs.getInt("double",1));return true }
+            override fun onLongPress(e: MotionEvent) { action(prefs.getInt("long",0)) }
+        })
+        var downX=0f;var downY=0f;var initialX=0;var initialY=0;var dragging=false
+        view.setOnTouchListener { _,event ->
+            when(event.actionMasked) {
+                MotionEvent.ACTION_DOWN->{reveal(false);downX=event.rawX;downY=event.rawY;initialX=p.x;initialY=p.y;dragging=false}
+                MotionEvent.ACTION_MOVE->{
+                    val dx=event.rawX-downX;val dy=event.rawY-downY
+                    if(abs(dx)+abs(dy)>dp(8)) dragging=true
+                    if(dragging) { p.x=(initialX+dx.toInt()).coerceIn(0,max(0,captureWidth-size));p.y=(initialY+dy.toInt()).coerceIn(0,max(0,captureHeight-size));windows.updateViewLayout(view,p) }
+                }
+                MotionEvent.ACTION_UP->if(dragging) {
+                    val center=Point(p.x+size/2,p.y+size/2)
+                    val right=max(0,captureWidth-size)
+                    p.x=when(prefs.getInt("edge",0)){1->0;2->right;else->if(center.x<captureWidth/2)0 else right}
+                    if(prefs.getBoolean("fixedPoint",false)&&center.x in size..right){p.x=initialX;p.y=initialY}
+                    windows.updateViewLayout(view,p)
+                    prefs.edit().putInt("bubbleX",p.x).putInt("bubbleY",p.y).apply()
+                    if(!busy && prefs.getBoolean("dragTranslate",true) && center.x in size..right){
+                        main.removeCallbacks(repeat)
+                        automatic=false;selected=null;copying=false;drop=center;requestCapture()
+                    }
+                }
+            }
+            if(event.actionMasked==MotionEvent.ACTION_UP || event.actionMasked==MotionEvent.ACTION_CANCEL)reveal()
+            if(dragging) { val cancel=MotionEvent.obtain(event);cancel.action=MotionEvent.ACTION_CANCEL;gestures.onTouchEvent(cancel);cancel.recycle() }
+            else gestures.onTouchEvent(event)
+            true
+        }
+        bubble=view;bubbleParams=p
+        updatePoint();reveal()
+        try { windows.addView(view,p); if(Build.VERSION.SDK_INT>=29)view.systemGestureExclusionRects=listOf(Rect(0,0,size,size)) } catch(_: Exception) { bubble=null;stopSelf() }
+    }
+    private fun updatePoint(){
+        val view=bubble ?: return
+        if(prefs.getBoolean("wordPoint",false)){
+            view.background=GradientDrawable().apply{shape=GradientDrawable.OVAL;setColor(0xff10b981.toInt());setStroke(dp(2),Color.WHITE)}
+            val icon=getDrawable(R.drawable.nav_word)!!.mutate()
+            icon.setTint(Color.WHITE);icon.setBounds(0,0,dp(25),dp(25))
+            view.setCompoundDrawables(null,icon,null,null);view.setPadding(0,((bubbleParams?.height ?: dp(56))-dp(25))/2,0,0)
+        }else{
+            view.setCompoundDrawables(null,null,null,null);view.setPadding(0,0,0,0)
+            view.background=bubbleArt(this)
+        }
+    }
+    private fun toggleWord(){
+        pauseCapture(true)
+        val enabled=!prefs.getBoolean("wordPoint",false)
+        prefs.edit().putBoolean("wordPoint",enabled).apply()
+        updatePoint();toast(if(enabled)"단어 위에 버블을 놓으세요" else "문장 번역 모드")
+    }
+    private fun selectArea(repeatSelection: Boolean = false) {
+        if(busy || stopped) return
+        automatic=false;main.removeCallbacks(repeat);removeResults();removeMenu();bubble?.visibility=View.GONE
+        val view=SelectionView(this) { region ->
+            selected=region;removeSelection();showBubble()
+            if(region!=null) { automatic=repeatSelection;requestCapture() }
+        }
+        selectionView=view;windows.addView(view,params(-1,-1))
+    }
+    private fun chatPanel(){
+        pauseCapture(true)
+        val panel=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(18),dp(12),dp(18),dp(12))
+            background=GradientDrawable().apply{cornerRadius=dp(20).toFloat();setColor(Color.WHITE)}
+        }
+        val entry=EditText(this).apply{
+            hint="번역할 대화 입력";setHintTextColor(Color.DKGRAY);setTextColor(Color.BLACK);maxLines=5
+            setBackgroundColor(0xffeff9f5.toInt())
+            setPadding(dp(12),dp(12),dp(12),dp(12))
+        }
+        val output=TextView(this).apply{setTextColor(Color.rgb(0,91,69));textSize=17f;maxLines=6;setTextIsSelectable(true)}
+        val actions=LinearLayout(this)
+        val bar=LinearLayout(this)
+        val lang=prefs.getString("target","ko")!!
+        val source=prefs.getString("source","auto")!!
+        var reverse=false
+        val direction=Button(this).apply{
+            setTextColor(Color.BLACK);background=null
+            text="채팅 번역   $source → $lang"
+            setOnClickListener{
+                if(source=="auto"){toast("언어 전환은 홈에서 원본 언어를 지정한 뒤 사용할 수 있습니다.");return@setOnClickListener}
+                reverse=!reverse;text=if(reverse)"채팅 번역   $lang → $source" else "채팅 번역   $source → $lang"
+            }
+        }
+        bar.addView(direction,LinearLayout.LayoutParams(0,-2,1f))
+        bar.addView(Button(this).apply{text="닫기";setTextColor(Color.BLACK);background=null;setOnClickListener{removeMenu()}})
+        panel.addView(bar);panel.addView(entry);panel.addView(output);panel.addView(actions)
+        val copy=Button(this).apply{
+            text="복사";isEnabled=false;setOnClickListener{
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("번역",output.text));removeMenu()
+            }
+        }
+        val run=Button(this).apply{
+            text="번역";setOnClickListener {
+                val body=entry.text.toString().trim()
+                if(body.isNotEmpty()){
+                    isEnabled=false;copy.isEnabled=false;direction.isEnabled=false;entry.isEnabled=false
+                    output.text="번역 중…"
+                    fun display(result:String,ok:Boolean){
+                        if(menuView!==panel)return
+                        output.text=result;copy.isEnabled=ok;isEnabled=true;direction.isEnabled=true;entry.isEnabled=true
+                    }
+                    engine.translate(body,if(reverse) lang else source,if(reverse) source else lang,{display(it,true)},{display(it,false)})
+                }
+            }
+        }
+        listOf(run,copy).forEach{actions.addView(it,LinearLayout.LayoutParams(0,-2,1f))}
+        val p=params(min(dp(345),captureWidth-dp(16)),-2).apply{
+            flags=0;gravity=Gravity.CENTER
+            @Suppress("DEPRECATION")
+            softInputMode=WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        }
+        menuView=panel;windows.addView(panel,p)
+    }
+
+    private fun showMenu() {
+        if(stopped) return
+        // A visible menu must never enter the next OCR frame. Pause invalidates queued results.
+        val wasAutomatic=automatic
+        pauseCapture(true, clearResults=false)
+        removeMenu()
+        val layout=GridLayout(this).apply { columnCount=2;setPadding(dp(9),dp(9),dp(9),dp(9));background=GradientDrawable().apply{cornerRadius=dp(20).toFloat();setColor(Color.WHITE)} }
+        val icons=listOf(R.drawable.nav_screen,R.drawable.nav_chat,R.drawable.nav_copy,R.drawable.nav_word,R.drawable.nav_photo,R.drawable.nav_play,R.drawable.nav_history,R.drawable.nav_text,R.drawable.nav_copy,R.drawable.nav_arrow)
+        fun action(title: String,run: ()->Unit) {
+            val icon=getDrawable(icons.getOrElse(layout.childCount){R.drawable.nav_settings})!!.mutate()
+            icon.setTint(if(title=="종료")Color.rgb(175,44,44) else Color.rgb(10,164,118));icon.setBounds(0,0,dp(22),dp(22))
+            layout.addView(Button(this).apply {
+                text=title;textSize=13f;isAllCaps=false;setTextColor(Color.rgb(28,47,40));background=null;stateListAnimator=null
+                setCompoundDrawables(null,icon,null,null);compoundDrawablePadding=dp(5);setPadding(dp(3),dp(10),dp(3),dp(8))
+                setOnClickListener { removeMenu();run() }
+            },GridLayout.LayoutParams().apply{width=(min(dp(316),captureWidth)-dp(20))/2;height=-2})
+        }
+        action("전체 화면 번역") { selected=null;requestCapture() }
+        action("채팅 번역") { chatPanel() }
+        action("화면 복사") { this@CaptureService.action(5) }
+        action(if(prefs.getBoolean("wordPoint",false)) "문장 모드" else "단어 모드") { toggleWord() }
+        action("영역 선택") { selectArea() }
+        action("영역 자동 번역") { selectArea(true) }
+        action(if(wasAutomatic) "자동 번역 재개" else "자동 번역 시작") { automatic=true;requestCapture() }
+        action("원문 / 번역 전환") { resultView?.let { it.original=!it.original;it.invalidate() } }
+        action("번역문 복사") { resultView?.blocks?.joinToString("\n"){it.translated}?.let{getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("번역",it))} }
+        action("결과 닫기") { pauseCapture(true) }
+        if(getSystemService(NotificationManager::class.java).areNotificationsEnabled())action("버튼 숨기기 (알림에서 복원)") { pauseCapture(false) }
+        action("종료") { stopSelf() }
+        action("메뉴 닫기") { }
+        val p=params(min(dp(316),captureWidth),min(dp(484),captureHeight*4/5)).apply { gravity=Gravity.CENTER }
+        val scroll=ScrollView(this).apply{addView(layout)};menuView=scroll;windows.addView(scroll,p)
+    }
+    private fun requestCapture() {
+        if(busy || stopped || projection==null) return
+        busy=true;main.removeCallbacks(repeat);removeResults();removeMenu();bubble?.visibility=View.GONE
+        // Drain frames containing our old overlay, then wait for the compositor to remove it.
+        pending.set(false)
+        val token=session.current()
+        main.postDelayed({ if(!stopped && session.accepts(token)) { pending.set(true);main.postDelayed(timeout,5000) } },250)
+    }
+    private fun pauseCapture(show: Boolean, clearResults: Boolean = true) {
+        drop=null;copying=false;automatic=false;pending.set(false);session.invalidate();busy=false
+        previousPixels=null;previousBlocks=null;previousConfig=""
+        main.removeCallbacks(repeat);main.removeCallbacks(timeout)
+        if(clearResults) removeResults()
+        removeSelection();removeMenu()
+        if(show) showBubble() else bubble?.visibility=View.GONE
+    }
+    private fun process(bitmap: Bitmap) {
+        main.removeCallbacks(timeout)
+        val token=session.current()
+        val region=selected?.let { CaptureGeometry.scale(it,captureWidth,captureHeight,bitmap.width,bitmap.height) }
+        if(region!=null && (region.width<=0 || region.height<=0)){
+            bitmap.recycle();pauseCapture(true);toast("영역을 다시 선택해 주세요.");return
+        }
+        val source=prefs.getString("source","auto")!!;val target=prefs.getString("target","ko")!!;val script=prefs.getString("script","multi")!!
+        val point=drop;drop=null
+        val copyMode=copying;copying=false
+        if(copyMode || point!=null){
+            val word=point!=null && prefs.getBoolean("wordPoint",false)
+            fun fail(reason:String){if(!stopped && session.accepts(token))finishFailure(reason)}
+            engine.scan(bitmap,script,word,{raw->
+                if(stopped || !session.accepts(token))return@scan
+                if(raw.isEmpty()){fail("인식된 글자가 없습니다.");return@scan}
+                if(point==null){
+                    present(raw,bitmap.width,bitmap.height,FloatingTools.Mode.COPY,source,target)
+                }else{
+                    val x=point.x.toFloat()*bitmap.width/captureWidth
+                    val y=point.y.toFloat()*bitmap.height/captureHeight
+                    val best=raw.minBy{b->
+                        val dx=max(0f,max(b.bounds.left-x,x-b.bounds.right))
+                        val dy=max(0f,max(b.bounds.top-y,y-b.bounds.bottom))
+                        dx*dx+dy*dy
+                    }
+                    fun translatePoint(language:String){
+                        if(stopped || !session.accepts(token))return
+                        engine.translate(best.original,language,target,{meaning->
+                        if(!stopped && session.accepts(token)){
+                            val block=best.copy(translated=meaning)
+                            present(listOf(block),bitmap.width,bitmap.height,if(word)FloatingTools.Mode.WORD else FloatingTools.Mode.PHRASE,language,target)
+                            if(prefs.getBoolean("saveHistory",true))record(block,language,target,false)
+                        }
+                        },::fail)
+                    }
+                    if(source=="auto" && word){
+                        val row=raw.filter{it.bounds.centerY() in best.bounds.top..best.bounds.bottom}
+                            .sortedBy{it.bounds.left}.joinToString(" "){it.original}
+                        engine.sourceLanguage(row,::translatePoint,::fail)
+                    } else translatePoint(source)
+                }
+            },::fail)
+            return
+        }
+        val config="$source:$target:$script:$point:${bitmap.width}:${bitmap.height}:$region"
+        imageHandler.post {
+            val pixels=IntArray(bitmap.width*bitmap.height);bitmap.getPixels(pixels,0,bitmap.width,0,0,bitmap.width,bitmap.height)
+            val unchanged=previousConfig==config && previousPixels?.contentEquals(pixels)==true
+            main.post result@ {
+                if(stopped || !session.accepts(token)) { bitmap.recycle();return@result }
+                if(unchanged && previousBlocks!=null) { displayResults(previousBlocks!!,bitmap.width,bitmap.height);bitmap.recycle();return@result }
+                val clipped=if(region!=null) Bitmap.createBitmap(bitmap,region.left,region.top,region.width,region.height) else bitmap
+                val fullWidth=bitmap.width;val fullHeight=bitmap.height
+                engine.recognize(clipped,script,source,target,{ blocks ->
+                    if(stopped || !session.accepts(token)) return@recognize
+                    val positioned=blocks.filter{it.original.trim()!=it.translated.trim()}.map { it.copy(bounds=Rect(it.bounds).apply { offset(region?.left ?: 0,region?.top ?: 0) }) }
+                    previousPixels=pixels;previousConfig=config;previousBlocks=positioned
+                    displayResults(positioned,fullWidth,fullHeight)
+                    val text=positioned.joinToString("\n") { it.original }
+                    if(text.isNotBlank() && text!=lastSaved && prefs.getBoolean("saveHistory",true)) {
+                        lastSaved=text;imageHandler.post { HistoryStore(this).use { store -> store.add(text,positioned.joinToString("\n") { it.translated },source,target) } }
+                    }
+                },{ message -> if(!stopped && session.accepts(token)) { previousPixels=null;previousBlocks=null;finishFailure(message) } })
+            }
+        }
+    }
+    private fun record(block:TranslationBlock,from:String,to:String,favorite:Boolean){
+        imageHandler.post{
+            val saved=runCatching{ HistoryStore(this).use{it.add(block.original,block.translated,from,to,favorite)} }.isSuccess
+            if(favorite)main.post{if(!stopped)toast(if(saved)"단어장에 저장했습니다." else "저장 실패")}
+        }
+    }
+    private fun present(blocks:List<TranslationBlock>,width:Int,height:Int,mode:FloatingTools.Mode,source:String,target:String){
+        busy=false
+        val view=FloatingTools(this,blocks,captureWidth,captureHeight,width,height,mode,
+            close={pauseCapture(true)},
+            copy={v->if(v.isNotBlank()){
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("텍스트",v))
+                toast("복사했습니다.")
+            }else toast("먼저 글자를 선택하세요.")},
+            speak={v->
+                val revision=++speechRevision
+                val owner=tools
+                speech?.stop()
+                fun read(lang:String){
+                    if(stopped || owner==null || owner!==tools || revision!=speechRevision)return
+                    if(!canSpeak || (speech?.setLanguage(java.util.Locale.forLanguageTag(lang)) ?: -1)<0)toast("이 언어의 음성을 확인하세요.")
+                    else speech?.speak(v,android.speech.tts.TextToSpeech.QUEUE_FLUSH,null,"selection")
+                }
+                if(v.isNotBlank())if(source=="auto")engine.sourceLanguage(v,::read){
+                    if(!stopped && owner===tools && revision==speechRevision)toast(it)
+                } else read(source)
+            },
+            save={record(it,source,target,true)},
+            translate={v,show->engine.translate(v,source,target,show,show)})
+        tools=view
+        windows.addView(view,params(-1,-1))
+        showBubble()
+    }
+    private fun displayResults(blocks: List<TranslationBlock>,width: Int,height: Int) {
+        busy=false
+        if(blocks.isEmpty()) { if(!automatic) toast("번역할 다른 언어를 찾지 못했습니다. OCR 설정을 확인하세요.") }
+        else {
+            val view=ResultOverlayView(this,captureWidth,captureHeight).apply { this.blocks=blocks;imageWidth=width;imageHeight=height }
+            if(!automatic){
+                val gestures=GestureDetector(this,object:GestureDetector.SimpleOnGestureListener(){
+                    override fun onDown(e:MotionEvent)=true
+                    override fun onSingleTapUp(e:MotionEvent):Boolean{
+                        val current=view.blockAt(e.x,e.y)
+                        if(current==null)removeResults()
+                        else {view.original=!view.original;view.invalidate()}
+                        return true
+                    }
+                    override fun onLongPress(e:MotionEvent){
+                        val current=view.blockAt(e.x,e.y)?:return
+                        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("번역",current.translated))
+                        toast("번역문을 복사했습니다.")
+                    }
+                    override fun onFling(first:MotionEvent?,last:MotionEvent,dx:Float,dy:Float):Boolean{
+                        if(dy < -dp(300)){removeResults();return true};return false
+                    }
+                })
+                view.setOnTouchListener{_,event->gestures.onTouchEvent(event)}
+                if(!prefs.getBoolean("resultHelp",false)){
+                    toast("번역문 탭: 원문 · 길게: 복사 · 빈 곳 탭: 닫기")
+                    prefs.edit().putBoolean("resultHelp",true).apply()
+                }
+            }
+            resultView=view;windows.addView(view,params(-1,-1,!automatic))
+            bubble?.let{b->bubbleParams?.let{bp->remove(b);windows.addView(b,bp)}}
+        }
+        showBubble();scheduleNext()
+    }
+    private fun scheduleNext() { main.removeCallbacks(repeat);if(automatic && !stopped) main.postDelayed(repeat,prefs.getInt("interval",3).coerceIn(2,15)*1000L) }
+    private fun finishFailure(message: String) { busy=false;automatic=false;pending.set(false);main.removeCallbacks(timeout);toast(message);showBubble() }
+    private fun toast(message: String) { Toast.makeText(this,message,Toast.LENGTH_LONG).show() }
+    private fun remove(view: View?) { if(view!=null) try { windows.removeView(view) } catch(_: IllegalArgumentException) { android.util.Log.d("ScreenTranslator","Overlay already detached") } }
+    private fun removeResults() { remove(resultView);resultView=null;remove(tools);tools=null;speechRevision++;speech?.stop() }
+    private fun removeSelection() { remove(selectionView);selectionView=null }
+    private fun removeMenu() { remove(menuView);menuView=null }
+    override fun onDestroy() {
+        stopped=true;pending.set(false);session.invalidate();main.removeCallbacksAndMessages(null)
+        speech?.shutdown();speech=null
+        getSystemService(android.hardware.SensorManager::class.java).unregisterListener(this)
+        unregisterReceiver(screenOff);removeResults();removeSelection();removeMenu();remove(bubble);bubble=null
+        display?.release();display=null
+        projection?.unregisterCallback(projectionCallback);projection?.stop();projection=null
+        val old=reader;reader=null;imageHandler.post { old?.close();worker.quitSafely() }
+        previousPixels=null;previousBlocks=null;engine.close();stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+}

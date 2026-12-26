@@ -1,0 +1,1 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android" android:minWidth="120dp" android:minHeight="48dp" android:initialLayout="@layout/translator_widget" android:updatePeriodMillis="0" android:resizeMode="horizontal" android:widgetCategory="home_screen"/>

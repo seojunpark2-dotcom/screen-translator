@@ -1,0 +1,25 @@
+package com.seojun.screentranslator
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class CaptureGeometryTest {
+    @Test fun reversedDragIsNormalizedAndClamped() {
+        assertEquals(PixelRegion(0, 20, 100, 80), CaptureGeometry.region(120f, 80f, -5f, 20f, 100, 200))
+    }
+    @Test fun emptySelectionIsRejected() {
+        assertNull(CaptureGeometry.region(20f, 20f, 20f, 90f, 100, 200))
+    }
+    @Test fun coordinatesScaleToCapturedImage() {
+        assertEquals(PixelRegion(100, 200, 300, 400), CaptureGeometry.scale(PixelRegion(50,100,150,200), 500,1000,1000,2000))
+    }
+    @Test fun cacheSeparatesLanguagesAndEvictsOldEntries() {
+        val cache = TranslationCache(2)
+        cache.put("hello", "en", "ko", "안녕")
+        assertNull(cache.get("hello", "en", "ja"))
+        assertEquals("안녕", cache.get("hello", "en", "ko"))
+        cache.put("one", "en", "ko", "하나")
+        cache.put("two", "en", "ko", "둘")
+        assertNull(cache.get("hello", "en", "ko"))
+    }
+}

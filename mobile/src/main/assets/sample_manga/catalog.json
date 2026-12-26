@@ -1,0 +1,58 @@
+[
+  {
+    "enabled": true,
+    "id": "the-last-pudding-en",
+    "title": "The Last Pudding",
+    "coverUrl": "file:///android_asset/sample_manga/en/00.webp",
+    "sourceLanguage": "en",
+    "readingDirection": "LTR",
+    "pages": [
+      "file:///android_asset/sample_manga/en/00.webp",
+      "file:///android_asset/sample_manga/en/01.webp",
+      "file:///android_asset/sample_manga/en/02.webp",
+      "file:///android_asset/sample_manga/en/03.webp",
+      "file:///android_asset/sample_manga/en/04.webp",
+      "file:///android_asset/sample_manga/en/05.webp",
+      "file:///android_asset/sample_manga/en/06.webp",
+      "file:///android_asset/sample_manga/en/07.webp",
+      "file:///android_asset/sample_manga/en/08.webp",
+      "file:///android_asset/sample_manga/en/09.webp",
+      "file:///android_asset/sample_manga/en/10.webp",
+      "file:///android_asset/sample_manga/en/11.webp",
+      "file:///android_asset/sample_manga/en/12.webp"
+    ],
+    "credits": {
+      "author": "BubbleRead",
+      "license": "All rights reserved."
+    },
+    "revision": "f13dd95d62356880668d38ea907ae4e3f50d7b4f072d572ffdf0c560c05ea6b9"
+  },
+  {
+    "enabled": true,
+    "id": "the-last-pudding-ja",
+    "title": "最後のプリン",
+    "coverUrl": "file:///android_asset/sample_manga/ja/00.webp",
+    "sourceLanguage": "ja",
+    "readingDirection": "LTR",
+    "pages": [
+      "file:///android_asset/sample_manga/ja/00.webp",
+      "file:///android_asset/sample_manga/ja/01.webp",
+      "file:///android_asset/sample_manga/ja/02.webp",
+      "file:///android_asset/sample_manga/ja/03.webp",
+      "file:///android_asset/sample_manga/ja/04.webp",
+      "file:///android_asset/sample_manga/ja/05.webp",
+      "file:///android_asset/sample_manga/ja/06.webp",
+      "file:///android_asset/sample_manga/ja/07.webp",
+      "file:///android_asset/sample_manga/ja/08.webp",
+      "file:///android_asset/sample_manga/ja/09.webp",
+      "file:///android_asset/sample_manga/ja/10.webp",
+      "file:///android_asset/sample_manga/ja/11.webp",
+      "file:///android_asset/sample_manga/ja/12.webp"
+    ],
+    "credits": {
+      "author": "BubbleRead",
+      "license": "All rights reserved."
+    },
+    "revision": "929748de6e48bdf39c89f44b5813905bf4f3df78d3cd4419b82ad416d049617b"
+  }
+]
