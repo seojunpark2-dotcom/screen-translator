@@ -1,4 +1,4 @@
-[스크린번역 0.4.0 APK 다운로드](https://github.com/seojunpark2-dotcom/screen-translator/releases/download/v0.4.0/%EC%8A%A4%ED%81%AC%EB%A6%B0%EB%B2%88%EC%97%AD%20-%200.4.0.apk)
+[스크린번역 0.4.0 APK 다운로드](https://github.com/seojunpark2-dotcom/screen-translator/releases/download/v0.4.0/-.0.4.0.apk)
 
 # 스크린번역 0.4.0
 
