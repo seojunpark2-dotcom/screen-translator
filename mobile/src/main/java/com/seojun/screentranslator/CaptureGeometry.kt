@@ -21,11 +21,13 @@ object CaptureGeometry {
     }
 }
 class TranslationCache(private val capacity: Int) {
-    private data class Key(val text: String,val source: String,val target: String)
+    private data class Key(val text: String,val source: String,val target: String,val scene:String)
     private val entries=object: LinkedHashMap<Key,String>(16,0.75f,true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key,String>?) = size>capacity
     }
-    @Synchronized fun get(text: String,source: String,target: String): String? = entries[Key(text,source,target)]
-    @Synchronized fun put(text: String,source: String,target: String,result: String) { entries[Key(text,source,target)]=result }
+    @Synchronized fun get(text: String,source: String,target: String,scene:String=""): String? = entries[Key(text,source,target,scene)]
+    @Synchronized fun put(text: String,source: String,target: String,result: String,scene:String="") {
+        entries[Key(text,source,target,scene)]=result
+    }
     @Synchronized fun clear() = entries.clear()
 }

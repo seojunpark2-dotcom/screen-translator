@@ -6,11 +6,11 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.view.ViewTreeObserver
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -69,7 +69,7 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
         return labels
     }
 
-    private fun toggle(key: String, default: Boolean, title: String, description: String) {
+    private fun toggle(key: String, default: Boolean, title: String, description: String): View {
         val thumb = View(activity)
         val track = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(dp(52), dp(32))
@@ -106,6 +106,7 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
             render()
             updateSample()
         }
+        return line
     }
 
     private fun slider(key: String, initial: Int, range: IntProgression, unit: String, title: String,
@@ -165,15 +166,24 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
 
     private fun preview() {
         var previewDark = dark
-        val sample = textView("어디서든지 텍스트를 번역하세요.", 14).apply { gravity = Gravity.CENTER }
+        val original = textView("Where to?", 15).apply {
+            gravity = Gravity.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val sample = textView("어디로 갈까요?", 14).apply { gravity = Gravity.CENTER }
+        val example = FrameLayout(activity).apply {
+            addView(original, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            addView(sample, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        }
         val light = textView("☼", 25, accent).apply {
             gravity = Gravity.CENTER
             contentDescription = "미리보기 배경 전환"
         }
         val panel = FrameLayout(activity).apply {
             minimumHeight = dp(85)
-            elevation = dp(1).toFloat()
-            addView(sample, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER).apply { marginEnd = dp(68) })
+            addView(example, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER).apply {
+                marginStart = dp(12); marginEnd = dp(68)
+            })
             addView(light, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.BOTTOM).apply {
                 marginEnd = dp(12); bottomMargin = dp(5)
             })
@@ -183,51 +193,62 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
             val shade = if (previewDark) 0xff333333.toInt() else 0xffeeeeee.toInt()
             panel.background = shape(shade, 12)
             val fill = Paint()
-            val paint = android.text.TextPaint()
+            val paint = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                density = activity.resources.displayMetrics.density
+            }
             FullOverlayStyle(activity).applyTo(paint, fill, false, shade)
+            original.setTextColor(if (previewDark) Color.WHITE else Color.BLACK)
+            val padding = dp(prefs.getInt("fullPadding", 2).coerceIn(0, 8))
+            original.setPadding(padding, padding, padding, padding)
+            sample.setPadding(padding, padding, padding, padding)
+            original.foreground = ColorDrawable(fill.color)
             sample.setBackgroundColor(fill.color)
             sample.setTextColor(paint.color)
             sample.setTextSize(TypedValue.COMPLEX_UNIT_PX, paint.textSize)
-            sample.typeface = if (paint.isFakeBoldText) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            sample.paint.set(paint)
+            sample.requestLayout()
+            sample.invalidate()
         }
         updateSample()
         light.setOnClickListener { previewDark = !previewDark; updateSample() }
-
-        // Keep the sample visible as the user scrolls down to the size and color controls.
-        val pin = ViewTreeObserver.OnScrollChangedListener {
-            val scroll = container.parent as? android.widget.ScrollView
-            panel.translationY = ((scroll?.scrollY ?: 0) - dp(16)).coerceAtLeast(0).toFloat()
-        }
-        panel.viewTreeObserver.addOnScrollChangedListener(pin)
-        panel.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) = Unit
-            override fun onViewDetachedFromWindow(v: View) {
-                if (v.viewTreeObserver.isAlive) v.viewTreeObserver.removeOnScrollChangedListener(pin)
-            }
-        })
     }
 
     private fun typography(area: Boolean) {
         val prefix = if (area) "area" else "full"
         heading("텍스트")
         colorPicker(prefix + "TextColor", if (area) Color.BLACK else Color.WHITE,
-            "텍스트 색상", "디스플레이 텍스트 색상 설정")
+            "텍스트 색상", if (area) "디스플레이 텍스트 색상 설정" else "순백색 배경과 스마트 배경을 끄면 적용됩니다.")
         slider(prefix + "TextSize", if (area) 13 else 14, 8..21, "",
             "텍스트 크기", "번역된 텍스트의 디스플레이 크기 설정")
         toggle(prefix + "Bold", false, "굵은 텍스트 표시", "번역된 텍스트를 굵게 표시")
         heading("배경")
         colorPicker(prefix + "Background", if (area) Color.WHITE else 0xff222222.toInt(),
-            "배경 색상", "번역된 텍스트의 배경 색상 설정")
+            "배경 색상", if (area) "번역된 텍스트의 배경 색상 설정" else "원문 가리기를 켜고 순백색 배경과 스마트 배경을 끄면 적용됩니다.")
     }
 
     private fun fullscreen() {
         preview()
         toggle("fullContinuous", true, "연속 번역",
             "스크롤하거나 페이지를 넘기면 자동으로 다시 번역합니다. 플로팅 버튼을 한 번 누르면 일시정지하고, 알림에서 ‘종료’를 누르면 화면 공유가 끝납니다. 끄면 현재 화면만 한 번 번역합니다.")
-        heading("디스플레이")
-        toggle("fullTransparent", true, "투명 배경", "전체 화면 번역이 활성화되면 텍스트는 투명 배경을 사용합니다.")
-        toggle("fullSmart", true, "🌟 스마트 배경 🌟",
-            "텍스트 배경과 색상을 자동으로 인식합니다. 이를 활성화하면 아래에서 설정한 텍스트 색상 및 배경이 무시됩니다")
+        heading("번역문 표시")
+        val cover = toggle("fullCover", !prefs.getBoolean("fullTransparent", false), "원문 가리기",
+            "번역문 뒤에 배경을 깔아 원문을 가립니다. 끄면 배경이 투명해집니다.")
+        val white = toggle("fullWhite", true, "순백색 배경",
+            "흰 바탕에 검은 글씨로 원문을 가립니다. 연속 번역 중엔 번역문 밖을 밀어 스크롤하고, 번역문을 눌러 원문을 잠깐 보세요. 끄면 자동 또는 직접 고른 색상을 쓰고 어디서나 스크롤할 수 있습니다.")
+        val refreshPreview = updateSample
+        updateSample = {
+            white.isEnabled = cover.isSelected
+            white.alpha = if (white.isEnabled) 1f else 0.5f
+            refreshPreview()
+        }
+        updateSample()
+        toggle("fullSharp", true, "글자 선명하게",
+            "글자와 배경의 대비를 높여 작은 글자도 또렷하게 표시합니다.")
+        slider("fullPadding", 2, 0..8, " dp", "배경 여백",
+            "원문 가장자리가 보이면 여백을 늘리세요.")
+        toggle("fullSmart", true, "스마트 배경",
+            "순백색 배경을 끄면 화면에 맞춰 색상을 고릅니다. 색상을 직접 고르려면 이 설정도 끄세요.")
+        typography(false)
         heading("한 번만 번역할 때의 조작")
         toggle("fullSwipe", false, "위로 밀어 닫기", "번역 화면을 위로 밀면 결과가 닫힙니다.")
         toggle("fullHideSettings", false, "설정 버튼 숨기기",
@@ -235,7 +256,6 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
         toggle("fullHideClose", false, "닫기 버튼 숨기기",
             "닫기 버튼을 숨기면 빈 곳을 눌러 결과를 닫을 수 있습니다.")
         toggle("fullBlankClose", false, "빈 곳을 눌러 닫기", "번역문이 없는 곳을 누르면 결과가 닫힙니다.")
-        typography(false)
     }
 
     private fun automaticGlobal() {

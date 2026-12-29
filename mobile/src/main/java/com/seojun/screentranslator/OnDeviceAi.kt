@@ -72,6 +72,24 @@ internal object OnDeviceAi {
         }
     }
 
+    /** Overlap cold initialization with OCR on the existing, single model owner. */
+    fun preload(context: Context, cancelled: () -> Boolean) {
+        val ctx = context.applicationContext
+        val generation = epoch.get()
+        worker.execute {
+            if (cancelled() || generation != epoch.get()) return@execute
+            val file = ModelStore.selected(ctx) ?: return@execute
+            if (loaded == file || !file.isFile) return@execute
+            try {
+                load(ctx, file)
+                idle = worker.schedule({ unload() }, 2, TimeUnit.MINUTES)
+            } catch (_: Exception) {
+                // generate() owns error reporting. A page with no translatable text needs no AI.
+                unload()
+            }
+        }
+    }
+
     fun generate(context: Context, task: String, text: String, cancelled: () -> Boolean = { false },
                  languages: TranslationPair? = null): String {
         check(Looper.myLooper() != Looper.getMainLooper())

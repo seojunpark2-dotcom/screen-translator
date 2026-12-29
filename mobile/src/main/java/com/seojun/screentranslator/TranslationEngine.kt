@@ -66,6 +66,32 @@ internal fun ocrCandidates(blocks: List<Pair<String,Rect>>, koreanOutput: Boolea
     return result
 }
 
+/** Different script recognizers can split a single balloon at different lines.
+ * Only stitch multiline boxes whose last and first lines occupy the same space. */
+private val balloonQuestion = Regex("""/[A-Z]{2,} [A-Z ]+\n[A-Z ]+\n[A-Z ']+\?""")
+
+internal fun mergeCaptionRows(ordered: List<Pair<String, Rect>>, correctEdges: Boolean): List<Pair<String, Rect>> {
+    val result = mutableListOf<Pair<String, Rect>>()
+    for ((text, box) in ordered) {
+        val start = text.substringBefore('\n').trim()
+        val index = if ('\n' !in text || start.none(Char::isLetter)) -1 else result.indexOfLast { (prior, rect) ->
+            val width = minOf(rect.right, box.right) - maxOf(rect.left, box.left)
+            val overlap = rect.bottom - box.top
+            rect.top < box.top && rect.bottom < box.bottom && overlap > 0 &&
+                width * 2 >= minOf(rect.width(), box.width()) && '\n' in prior &&
+                prior.substringAfterLast('\n').trim().equals(start, ignoreCase=true) &&
+                overlap * 2 >= minOf(rect.height() / prior.lines().size, box.height() / text.lines().size)
+        }
+        if (index == -1) result.add(text to box) else {
+            val (prior, rect) = result[index]
+            val joined = prior + "\n" + text.substringAfter('\n')
+            val caption = if (correctEdges && balloonQuestion.matches(joined)) joined.drop(1) else joined
+            result[index] = caption to Rect(rect).apply { union(box) }
+        }
+    }
+    return result
+}
+
 /** No network or pack preparation. A missing pack or a failed draft leaves the original intact. */
 internal fun translationInput(
     text: String, source: String, target: String, useDraft: Boolean, consent: Boolean,
@@ -102,11 +128,14 @@ class TranslationEngine internal constructor(
     @Volatile private var closed = false
     private val activeTasks = java.util.Collections.synchronizedSet(mutableSetOf<Task<*>>())
 
-    private fun <T> awaitTask(task: Task<T>, seconds: Long): T {
+    private fun <T> track(task: Task<T>): Task<T> {
         activeTasks.add(task)
         task.addOnCompleteListener { activeTasks.remove(task) }
-        return Tasks.await(task,seconds,TimeUnit.SECONDS)
+        return task
     }
+
+    private fun <T> awaitTask(task: Task<T>, seconds: Long): T =
+        Tasks.await(track(task), seconds, TimeUnit.SECONDS)
 
     private fun recognizer(script: String): TextRecognizer = recognizers.getOrPut(script) {
         when (script) {
@@ -152,6 +181,7 @@ class TranslationEngine internal constructor(
     private var options = AiOptions()
     private var aiEnabled = false
     private var needsSource = false
+    private var contextual = false
     private var terms = Glossary(emptyMap())
     private var draftLanguages: Set<String>? = null
     private var useDraft = false
@@ -169,6 +199,7 @@ class TranslationEngine internal constructor(
         val glossary = p["glossary"] as? String ?: "{}"
         val useModel = !((p["modelId"] as? String).isNullOrBlank())
         val needsSource = ModelInput.isTranslateGemma(p["modelId"] as? String)
+        val contextual = useModel && !needsSource && !(p["modelId"] as String).startsWith("Hy-MT3-")
         val key = listOf(p["modelRevision"], p["modelId"], p["modelConsent"], p["languagePackRevision"], options, glossary, p["source"],
             p["target"], p["script"], p["smartLanguage"], p["enhance"]).joinToString("\u0000")
     }
@@ -181,17 +212,22 @@ class TranslationEngine internal constructor(
         check(workerSettings == signature()) { "번역 설정이 바뀌었습니다. 다시 시도해 주세요." }
     }
 
-    private fun translateNow(text: String, source: String, target: String): String {
+    private fun scene(lines: List<String>, index: Int) =
+        if (contextual) dialogueContext(lines, index) else ""
+
+    private fun translateNow(text: String, source: String, target: String,
+                             context: String = "", caption: Boolean = false): String {
         checkCurrent()
         if (text.isBlank()) return ""
         val actual by lazy { if (source == "auto" && (!aiEnabled || needsSource)) detect(text) else source }
         val client by lazy { translator(actual, target).also { prepare(it) } }
-        return terms.translate(text) { fragment ->
+        return terms.translate(text) { raw ->
             checkCurrent()
-            if (fragment.none { it.isLetter() } || actual == target) fragment
-            else cache.get(fragment, actual, target) ?: run {
+            if (raw.none { it.isLetter() } || actual == target) return@translate raw
+            val fragment = if (caption && contextual && raw == text) options.caption(raw, source) else raw
+            cache.get(fragment, actual, target, context) ?: run {
                 val value = if (aiEnabled) {
-                    val task = options.task(actual,target)
+                    val task = withScene(options.task(actual,target), context)
                     val current = workerToken
                     AiText.parts(fragment, 280).joinToString(" ") { part ->
                         checkCurrent()
@@ -206,7 +242,7 @@ class TranslationEngine internal constructor(
                     }.trim()
                 } else awaitTask(client.translate(fragment), 90)
                 checkCurrent()
-                cache.put(fragment, actual, target, value)
+                cache.put(fragment, actual, target, value, context)
                 value
             }
         }
@@ -227,6 +263,7 @@ class TranslationEngine internal constructor(
                     terms = Glossary(decodeTerms(request.glossary))
                     aiEnabled = request.useModel
                     needsSource = request.needsSource
+                    contextual = request.contextual
                     draftLanguages = null
                     useDraft = aiEnabled && localGenerator == null &&
                         ModelStore.selected(app)?.name?.startsWith("qwen",ignoreCase = true) == true
@@ -262,17 +299,66 @@ class TranslationEngine internal constructor(
         }
 
     fun translateRegions(regions:List<TranslationBlock>,source:String,target:String,done:(List<TranslationBlock>)->Unit,failed:(String)->Unit)=
-        submit(done,failed){regions.map{if(closed)error("종료됨");it.copy(translated=translateNow(it.original,source,target))}}
+        submit(done,failed) {
+            val lines = regions.map { it.original }
+            regions.mapIndexed { index, block ->
+                block.copy(translated=translateNow(block.original,source,target,scene(lines,index),caption=true))
+            }
+        }
+
+    fun translatePoint(block: TranslationBlock, nearby: List<TranslationBlock>, source: String, target: String,
+                       done: (String) -> Unit, failed: (String) -> Unit) = submit(done, failed) {
+        val ordered = nearby.sortedWith(compareBy({ it.bounds.top }, { it.bounds.left }))
+        val index = ordered.indexOf(block)
+        val context = if (index < 0) "" else scene(ordered.map { it.original }, index)
+        translateNow(block.original, source, target, context, caption = index >= 0)
+    }
 
     fun recognize(bitmap: Bitmap, script: String, source: String, target: String,
                   done: (List<TranslationBlock>) -> Unit, failed: (String) -> Unit) = submit(done, failed) {
         readBlocks(bitmap,script,source,target,false,false)
     }
 
+    /** Keep the final callback atomic for history, but let a full-screen viewer read as we go. */
+    fun recognizeFull(
+        bitmap: Bitmap, script: String, source: String, target: String,
+        progress: (List<TranslationBlock>) -> Unit, done: (List<TranslationBlock>) -> Unit,
+        failed: (String) -> Unit, content: PixelRegion? = null, onLayout: ((List<Rect>) -> Unit)? = null
+    ) = submit(done, failed) {
+        val token = workerToken
+        val key = workerSettings
+        if (aiEnabled && localGenerator == null) {
+            OnDeviceAi.preload(app) { closed || generation.get() != token }
+        }
+        var lastUpdate: Long? = null
+        val layout = onLayout?.let { publish ->
+            { boxes: List<Rect> ->
+                main.post {
+                    if (!closed && generation.get() == token && key == signature()) publish(boxes)
+                }
+                Unit
+            }
+        }
+        readBlocks(bitmap, script, source, target, false, false, content, layout) { partial ->
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastUpdate?.let { now - it >= 200 } != false) {
+                lastUpdate = now
+                val snapshot = partial.toList()
+                main.post {
+                    if (!closed && generation.get() == token && key == signature()) progress(snapshot)
+                }
+            }
+        }
+    }
+
     fun scan(bitmap:Bitmap,script:String,words:Boolean,done:(List<TranslationBlock>)->Unit,failed:(String)->Unit) =
         submit(done,failed){readBlocks(bitmap,script,"auto","",true,words)}
 
-    private fun readBlocks(bitmap:Bitmap,script:String,source:String,target:String,raw:Boolean,words:Boolean):List<TranslationBlock>{
+    private fun readBlocks(
+        bitmap: Bitmap, script: String, source: String, target: String, raw: Boolean, words: Boolean,
+        content: PixelRegion? = null, onLayout: ((List<Rect>) -> Unit)? = null,
+        progress: ((List<TranslationBlock>) -> Unit)? = null
+    ): List<TranslationBlock> {
         val scripts = if (script == "multi") listOf("latin", "ko", "ja", "zh", "hi") else listOf(script)
         val blocks = mutableListOf<Pair<String, Rect>>()
         for (strip in PageGeometry.strips(bitmap.height)) {
@@ -282,21 +368,31 @@ class TranslationEngine internal constructor(
             val input=if(scale==1)tile else Bitmap.createScaledBitmap(tile,tile.width*scale,tile.height*scale,true)
             val image = InputImage.fromBitmap(input, 0)
             // On timeout the native task still owns tile; do not recycle it in a finally block.
-            for (alphabet in scripts) {
+            // Independent clients can overlap. Register each native task before awaiting any
+            // of them, and retain script order so overlapping OCR candidates rank as before.
+            val pairs = scripts.chunked(if (progress != null) 2 else 1)
+            for (group in pairs) {
                 checkCurrent()
-                val recognized = awaitTask(recognizer(alphabet).process(image), 60)
-                for (block in recognized.textBlocks) {
-                    fun add(text:String, box:Rect?) {
-                        if(box==null || text.isBlank())return
-                        blocks.add(text to Rect(box.left/scale,box.top/scale+strip.first,
-                            (box.right+scale-1)/scale,(box.bottom+scale-1)/scale+strip.first))
+                val tasks = group.map { track(recognizer(it).process(image)) }
+                for (job in tasks) {
+                    val recognized = Tasks.await(job, 60, TimeUnit.SECONDS)
+                    for (block in recognized.textBlocks) {
+                        fun add(text:String, box:Rect?) {
+                            if(box==null || text.isBlank())return
+                            blocks.add(text to Rect(box.left/scale,box.top/scale+strip.first,
+                                (box.right+scale-1)/scale,(box.bottom+scale-1)/scale+strip.first))
+                        }
+                        if(!words) add(block.text,block.boundingBox)
+                        else for(line in block.lines)for(element in line.elements)add(element.text,element.boundingBox)
                     }
-                    if(!words) add(block.text,block.boundingBox)
-                    else for(line in block.lines)for(element in line.elements)add(element.text,element.boundingBox)
                 }
             }
             if(input!==tile)input.recycle()
             if (tile !== bitmap) tile.recycle()
+        }
+        if (content != null) {
+            blocks.removeAll { (_, box) -> box.centerY() !in content.top until content.bottom ||
+                box.centerX() !in content.left until content.right }
         }
         val accepted = mutableListOf<TranslationBlock>()
         val inferLanguage = source=="auto" || prefs.getBoolean("smartLanguage",false)
@@ -304,12 +400,32 @@ class TranslationEngine internal constructor(
             try{detect(blocks.take(40).joinToString(" "){it.first}.take(700))}catch(_:IllegalArgumentException){null}
         } else null
         val koreanOutput = !raw && aiEnabled && target == "ko"
-        for ((text, box) in ocrCandidates(blocks, koreanOutput)) {
+        val found = ocrCandidates(blocks, koreanOutput)
+        val sorted = if (progress == null && (raw || !contextual)) found
+            else found.sortedWith(compareBy({ it.second.top }, { it.second.left }))
+        val ordered = if (!raw && contextual && options.manga && script == "multi")
+            mergeCaptionRows(sorted, options.spelling && options.voice != 4) else sorted
+        val lines = ordered.map { it.first }
+        onLayout?.invoke(ordered.map { Rect(it.second) })
+        fun append(text: String, value: String, box: Rect) {
+            accepted.add(TranslationBlock(text, value, Rect(box)))
+            if (progress != null && accepted.size < ordered.size && text.trim() != value.trim()) {
+                checkCurrent()
+                progress(accepted)
+            }
+        }
+        for ((index, item) in ordered.withIndex()) {
+            val (text, box) = item
             checkCurrent()
             if(raw){accepted.add(TranslationBlock(text,"",Rect(box)));continue}
+            if (script == "multi" && mixedOcrCode(text)) {
+                append(text, text, box)
+                continue
+            }
+            val context = scene(lines, index)
             if (koreanOutput && text.any { it in '가'..'힣' }) {
-                val translated = translateMixedBlock(text, terms) { translateNow(it, source, target) }
-                accepted.add(TranslationBlock(text, translated, Rect(box)))
+                val translated = translateMixedBlock(text, terms) { translateNow(it, source, target, context, true) }
+                append(text,translated,box)
                 continue
             }
             val fallback = if(source == "auto" && !aiEnabled) target else source
@@ -318,7 +434,7 @@ class TranslationEngine internal constructor(
                 else if(text.length<14 && inferred!=null)inferred
                 else try{ detect(text) }catch(_:IllegalArgumentException){inferred ?: fallback}
             } else source
-            accepted.add(TranslationBlock(text, translateNow(text, lang, target), Rect(box)))
+            append(text,translateNow(text,lang,target,context,caption=true),box)
         }
         return accepted.sortedWith(compareBy({ it.bounds.top }, { it.bounds.left }))
     }

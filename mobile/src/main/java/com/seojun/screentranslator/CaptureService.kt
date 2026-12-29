@@ -160,6 +160,10 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     private var bubble: TextView?=null
     private var bubbleParams: WindowManager.LayoutParams?=null
     private var resultView: ResultOverlayView?=null
+    // Only the current screen's live overlay can hold this full-resolution reference.
+    private var coverSource: Bitmap?=null
+    private val whiteLabels=mutableListOf<WhiteLabel>()
+    private var fullRegions=emptyList<Rect>()
     private var selectionView: View?=null
     private var menuView: View?=null
     private var selected: PixelRegion?=null
@@ -177,11 +181,15 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     private var captureWidth=1
     private var captureHeight=1
     private var previousPixels: CapturePixels?=null
-    private var previousBlocks: List<TranslationBlock>?=null
+    private data class PageResult(val blocks:List<TranslationBlock>, val regions:List<Rect>)
+    private var previousPage: PageResult?=null
     private var activeProfile: CaptureProfile?=null
     private var lastSaved=""
-    private val settingsChanged=SharedPreferences.OnSharedPreferenceChangeListener { _,_ ->
+    private val fullDisplayKeys=setOf("fullWhite","fullSharp","fullCover","fullPadding","fullSmart","fullTextSize",
+        "fullBold","fullBackground","fullTextColor")
+    private val settingsChanged=SharedPreferences.OnSharedPreferenceChangeListener { _,key ->
         if(!stopped && continuous && !prefs.getBoolean("fullContinuous",true)) pauseCapture(true)
+        else if(!stopped && continuous && key in fullDisplayKeys && watch!=null) invalidateTranslation()
         else if(!stopped && activeProfile?.let { it != profile() } == true) invalidateTranslation()
     }
     private val showProgress=Runnable {
@@ -271,6 +279,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         val attempt=recovery.arm() ?: return
         detachReader()
         val live=continuous
+        val keepSource=live && !prefs.getBoolean("fullWhite",true) && prefs.getBoolean("fullCover",!prefs.getBoolean("fullTransparent",false))
         val epoch=session.current()
         try {
             val next=ImageReader.newInstance(captureWidth,captureHeight,PixelFormat.RGBA_8888,3)
@@ -289,11 +298,14 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                         require(plane.pixelStride==4)
                         val sample=if(live) ScreenSample.read(plane.buffer,it.width,it.height,plane.rowStride) else null
                         if(first){
-                            val bitmap=frameBitmap(it)
+                            val (bitmap,original)=frameBitmap(it,keepSource)
                             first=false
                             main.post {
-                                if(next!==reader || stopped || !session.accepts(epoch) || !recovery.accept(attempt))bitmap.recycle()
-                                else {
+                                if(next!==reader || stopped || !session.accepts(epoch) || !recovery.accept(attempt)){
+                                    bitmap.recycle()
+                                    original?.recycle()
+                                }else {
+                                    coverSource=original
                                     main.removeCallbacks(timeout)
                                     if(sample!=null){
                                         watch=ScreenWatch(sample)
@@ -329,16 +341,17 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         }catch(_:Exception){ retryCapture() }
     }
 
-    private fun frameBitmap(frame:Image):Bitmap {
+    private fun frameBitmap(frame:Image,keepSource:Boolean): Pair<Bitmap,Bitmap?> {
         val plane=frame.planes.first()
         val data=packedRgba(plane.buffer,frame.width,frame.height,plane.rowStride)
         val full=Bitmap.createBitmap(frame.width,frame.height,Bitmap.Config.ARGB_8888)
         full.copyPixelsFromBuffer(data)
         val factor=1600f/max(full.width,full.height)
-        if(factor>=1f)return full
-        return try {
-            Bitmap.createScaledBitmap(full,max(1,(full.width*factor).toInt()),max(1,(full.height*factor).toInt()),true)
-        } finally { full.recycle() }
+        if(factor>=1f && !keepSource)return full to null
+        val small=if(factor>=1f) full.copy(Bitmap.Config.ARGB_8888,false)
+            else Bitmap.createScaledBitmap(full,max(1,(full.width*factor).toInt()),max(1,(full.height*factor).toInt()),true)
+        if(!keepSource)full.recycle()
+        return small to full.takeIf { keepSource }
     }
 
     private fun detachReader(){
@@ -376,7 +389,14 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                 view.getLocationOnScreen(pos)
                 PixelRegion(pos[0]-8,pos[1]-8,pos[0]+view.width+8,pos[1]+view.height+8)
             }
-            monitor.changed(sample,now,resultView?.drawnRegions().orEmpty(),button)
+            val painted=if(whiteLabels.isEmpty())resultView?.drawnRegions().orEmpty()
+                else whiteLabels.map { label ->
+                    val box=label.bounds
+                    val xy=intArrayOf(box.left,box.top)
+                    if(label.isLaidOut)label.getLocationOnScreen(xy)
+                    PixelRegion(xy[0]-3,xy[1]-3,xy[0]+box.width+3,xy[1]+box.height+3)
+                }
+            monitor.changed(sample,now,painted,button)
         } else monitor.changed(sample,now)
         if(changed)queueRefresh()
     }
@@ -627,7 +647,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         refreshDelay.reset()
         recovery.begin()
         main.removeCallbacks(arm)
-        main.postDelayed(arm,if(afterConsent) 400L else 150L)
+        main.postDelayed(arm,if(afterConsent) 400L else if(continuous) 95L else 150L)
     }
     private fun profile(): CaptureProfile {
         val source=prefs.getString("source","auto")!!
@@ -648,7 +668,8 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         detachReader()
         watch=null;refreshing=false;refreshDelay.reset()
         busy=false;processingFrame=false
-        activeProfile=null;previousPixels=null;previousBlocks=null
+        activeProfile=null;previousPixels=null;previousPage=null
+        fullRegions=emptyList()
         main.removeCallbacks(showProgress);main.removeCallbacks(repeat);main.removeCallbacks(timeout)
         subtitles.reset()
     }
@@ -726,8 +747,8 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     }
                     fun translatePoint(language:String){
                         if(!current())return
-                        engine.translate(best.original,language,target,{meaning->
-                            if(!current())return@translate
+                        engine.translatePoint(best,if(word)emptyList() else raw,language,target,{meaning->
+                            if(!current())return@translatePoint
                             val block=best.copy(translated=meaning)
                             present(listOf(block),width,height,if(word)FloatingTools.Mode.WORD else FloatingTools.Mode.PHRASE,language,target)
                             autoSpeak(meaning,target)
@@ -752,18 +773,25 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             val unchanged=previous?.matches(pixels)==true
             main.post result@ {
                 if(!current()) { bitmap.recycle();return@result }
-                if(unchanged && previousBlocks!=null) {
-                    displayResults(previousBlocks!!,bitmap.width,bitmap.height)
+                val cached=previousPage
+                if(unchanged && cached!=null) {
+                    fullRegions=cached.regions
+                    displayResults(cached.blocks,bitmap.width,bitmap.height)
                     bitmap.recycle();return@result
                 }
                 val clipped=if(region!=null) Bitmap.createBitmap(bitmap,region.left,region.top,region.width,region.height) else bitmap
                 val fullWidth=bitmap.width;val fullHeight=bitmap.height
                 if(clipped!==bitmap)bitmap.recycle()
-                engine.recognize(clipped,script,source,target,{ blocks ->
+                fun visible(blocks: List<TranslationBlock>) =
+                    blocks.filter { it.original.trim()!=it.translated.trim() }.map {
+                        if(region==null)it else it.copy(bounds=Rect(it.bounds).apply { offset(region.left,region.top) })
+                    }
+                fun complete(blocks: List<TranslationBlock>){
                     clipped.recycle()
-                    if(!current())return@recognize
-                    val positioned=blocks.filter{it.original.trim()!=it.translated.trim()}.map { it.copy(bounds=Rect(it.bounds).apply { offset(region?.left ?: 0,region?.top ?: 0) }) }
-                    previousPixels=pixels;previousBlocks=positioned
+                    if(!current())return
+                    val positioned=visible(blocks)
+                    previousPixels=pixels
+                    previousPage=PageResult(positioned,if(region==null)fullRegions else emptyList())
                     changedAt=SystemClock.elapsedRealtime()
                     if(!automatic)autoSpeak(positioned.joinToString(" "){it.translated},target)
                     displayResults(positioned,fullWidth,fullHeight)
@@ -771,10 +799,27 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     if(text.isNotBlank() && text!=lastSaved && prefs.getBoolean("saveHistory",true) && (!automatic || region==null || prefs.getBoolean("areaHistory",true))) {
                         lastSaved=text;imageHandler.post { HistoryStore(this).use { store -> store.add(text,positioned.joinToString("\n") { it.translated },source,target) } }
                     }
-                },::fail)
+                }
+                if(region==null){
+                    engine.recognizeFull(clipped,script,source,target,{ partial ->
+                        if(current() && continuous)renderLive(visible(partial),fullWidth,fullHeight,pixels)
+                    },::complete,::fail,screenContent(fullWidth,fullHeight)) { regions ->
+                        if(current())fullRegions=regions
+                    }
+                }else engine.recognize(clipped,script,source,target,::complete,::fail)
             }
         }
     }
+
+    private fun screenContent(width:Int,height:Int):PixelRegion? {
+        if(Build.VERSION.SDK_INT<30 || prefs.getBoolean("singleApp",false))return null
+        val metrics=windows.currentWindowMetrics
+        if(metrics.bounds.width()!=captureWidth || metrics.bounds.height()!=captureHeight)return null
+        val bars=metrics.windowInsets.getInsets(WindowInsets.Type.systemBars())
+        return CaptureGeometry.scale(PixelRegion(bars.left,bars.top,captureWidth-bars.right,captureHeight-bars.bottom),
+            captureWidth,captureHeight,width,height)
+    }
+
     private fun record(block:TranslationBlock,from:String,to:String,favorite:Boolean){
         imageHandler.post{
             val saved=runCatching{ HistoryStore(this).use{it.add(block.original,block.translated,from,to,favorite)} }.isSuccess
@@ -814,16 +859,96 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         if(tts.setLanguage(java.util.Locale.forLanguageTag(target))>=0)
             tts.speak(value.take(android.speech.tts.TextToSpeech.getMaxSpeechInputLength()),android.speech.tts.TextToSpeech.QUEUE_FLUSH,null,"translation")
     }
+    // A full-display opaque window would block scrolling. Use a white surface only
+    // where a translated block is drawn. A tap briefly uncovers the original controls.
+    private fun showWhiteLabels(blocks:List<TranslationBlock>,width:Int,height:Int,style:FullOverlayStyle) {
+        val first=whiteLabels.size
+        if(first>=blocks.size)return
+        watch?.present(SystemClock.elapsedRealtime(),first,blocks.size)
+        try {
+            for(index in first until blocks.size){
+                val label=WhiteLabel(this,blocks[index],width,height,captureWidth,captureHeight,style,fullRegions)
+                val box=label.bounds
+                val p=params(box.width,box.height).apply{
+                    x=box.left
+                    y=box.top
+                    flags=flags or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                    if(Build.VERSION.SDK_INT>=30)setFitInsetsTypes(0)
+                }
+                label.setOnClickListener {
+                    if(!stopped && continuous && label in whiteLabels){
+                        cancelFrame()
+                        removeResults()
+                        showBubble()
+                        main.postDelayed(repeat,1800)
+                    }
+                }
+                windows.addView(label,p)
+                whiteLabels.add(label)
+            }
+            // Keep the pause button reachable even if it lies over an OCR block.
+            val point=bubbleParams
+            val button=bubble
+            if(point!=null && button!=null && button.isShown && whiteLabels.drop(first).any {
+                val box=it.bounds
+                point.x<box.right && point.x+point.width>box.left &&
+                    point.y<box.bottom && point.y+point.height>box.top
+            }){
+                watch?.presentBubble(SystemClock.elapsedRealtime())
+                remove(button)
+                windows.addView(button,point)
+            }
+        } catch(_:RuntimeException){
+            pauseCapture(true)
+            toast("흰색 번역창을 표시할 수 없습니다. 전체 번역 설정에서 순백색 배경을 꺼 주세요.")
+        }
+    }
+
+    private fun renderLive(blocks:List<TranslationBlock>, width:Int, height:Int, pixels:CapturePixels?) {
+        if(blocks.isEmpty())return
+        val style=FullOverlayStyle(this)
+        if(style.white){
+            showWhiteLabels(blocks,width,height,style)
+            return
+        }
+        val existing=resultView
+        if(existing?.blocks==blocks)return
+        val view=existing ?: ResultOverlayView(this,captureWidth,captureHeight,fullScreen=true)
+        val now=SystemClock.elapsedRealtime()
+        val previousCount=view.blocks.size
+        view.imageWidth=width
+        view.imageHeight=height
+        view.samples=blocks.map { pixels?.sample(it.bounds.left,it.bounds.top) }
+        view.blocks=blocks
+        watch?.present(now,previousCount,blocks.size)
+        if(existing==null){
+            val layout=params(-1,-1,false)
+            if(Build.VERSION.SDK_INT>=31){
+                val allowed=getSystemService(android.hardware.input.InputManager::class.java).maximumObscuringOpacityForTouch
+                layout.alpha=min(0.8f,allowed)
+            }
+            view.setCoverSource(coverSource,layout.alpha)
+            resultView=view
+            windows.addView(view,layout)
+        }else view.invalidate()
+    }
+
     private fun displayResults(blocks: List<TranslationBlock>,width: Int,height: Int) {
         busy=false
         processingFrame=false
         lastError=null
+        if(continuous){
+            if(blocks.isEmpty())coverSource=null
+            renderLive(blocks,width,height,previousPixels)
+            showBubble()
+            return
+        }
         if(automatic && selected!=null && subtitles.hide(blocks.joinToString("\n"){it.original},SystemClock.elapsedRealtime(),prefs.getInt("areaHideSeconds",5))){
             showBubble();scheduleNext();return
         }
         if(blocks.isEmpty()) { if(!automatic) toast("번역할 다른 언어를 찾지 못했습니다. OCR 설정을 확인하세요.") }
         else {
-            val view=ResultOverlayView(this,captureWidth,captureHeight).apply { this.blocks=blocks;imageWidth=width;imageHeight=height
+            val view=ResultOverlayView(this,captureWidth,captureHeight,fullScreen=selected==null).apply { this.blocks=blocks;imageWidth=width;imageHeight=height
                 autoArea=automatic && selected!=null
                 samples=blocks.map{b->previousPixels?.sample(b.bounds.left,b.bounds.top)}
                 if(automatic && !continuous && selected==null)alpha=prefs.getInt("globalOpacity",100).coerceIn(10,100)/100f
@@ -856,7 +981,6 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     prefs.edit().putBoolean("resultHelp",true).apply()
                 }
             }
-            if(continuous)watch?.present(SystemClock.elapsedRealtime())
             resultView=view;windows.addView(view,params(-1,-1,!automatic))
             if(!automatic){
                 val bar=LinearLayout(this)
@@ -874,7 +998,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     windows.addView(bar,params(-2,-2).apply{gravity=Gravity.TOP or Gravity.END;y=dp(55);x=dp(10)})
                 }
             }
-            if(!continuous)bubble?.let{b->bubbleParams?.let{bp->remove(b);windows.addView(b,bp)}}
+            bubble?.let{b->bubbleParams?.let{bp->remove(b);windows.addView(b,bp)}}
         }
         showBubble();scheduleNext()
     }
@@ -887,6 +1011,8 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     }
     private fun finishFailure(message: String) {
         if(continuous && watch!=null){
+            // Keep valid rows. Clearing them here would look like another page change.
+            if(resultView==null)coverSource=null
             busy=false
             processingFrame=false
             showBubble()
@@ -900,7 +1026,14 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     }
     private fun toast(message: String) { Toast.makeText(this,message,Toast.LENGTH_LONG).show() }
     private fun remove(view: View?) { if(view!=null) try { windows.removeView(view) } catch(_: IllegalArgumentException) { android.util.Log.d("ScreenTranslator","Overlay already detached") } }
-    private fun removeResults() { question?.close();question=null;remove(controls);controls=null;remove(resultView);resultView=null;remove(tools);tools=null;speechRevision++;speech?.stop() }
+    private fun removeResults() {
+        coverSource=null
+        whiteLabels.forEach { remove(it) }
+        whiteLabels.clear()
+        question?.close();question=null;remove(controls);controls=null
+        remove(resultView);resultView=null;remove(tools);tools=null
+        speechRevision++;speech?.stop()
+    }
     private fun removeSelection() { remove(selectionView);selectionView=null }
     private fun removeMenu() { remove(menuView);menuView=null }
     private fun stopTranslation() {
@@ -920,7 +1053,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         display?.release();display=null
         projection?.unregisterCallback(projectionCallback);projection?.stop();projection=null
         val old=reader;reader=null;imageHandler.post { old?.close();worker.quitSafely() }
-        previousPixels=null;previousBlocks=null;engine.close();stopForeground(STOP_FOREGROUND_REMOVE)
+        previousPixels=null;previousPage=null;engine.close();stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 }

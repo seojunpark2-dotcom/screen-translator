@@ -53,6 +53,43 @@ class LiveCaptureTest {
         assertFalse(watch.changed(sample(-1,210,extra=true),280,rectangles,button))
         assertTrue(watch.changed(sample(-1),290,rectangles,button))
     }
+    @Test fun adjacentPartialAndFinalDrawsAreNotPageChanges(){
+        val watch=ScreenWatch(sample())
+        val rows=listOf(PixelRegion(195,590,405,653),PixelRegion(405,590,615,653))
+        watch.present(100,0,1)
+        watch.present(140,1,2)
+        assertFalse(watch.changed(sample(-1),170,rows))
+        assertFalse(watch.changed(sample(-1,210,extra=true),240,rows))
+        assertTrue(watch.changed(sample(-1,210),275,rows))
+    }
+
+    @Test fun whiteLabelsCanAppearInReverseOrder(){
+        val watch=ScreenWatch(sample())
+        val boxes=listOf(PixelRegion(195,590,405,653),PixelRegion(405,590,615,653))
+        watch.present(100,0,2)
+        assertFalse(watch.changed(sample(-1,210),140,boxes))
+        assertFalse(watch.changed(sample(-1,210,extra=true),195,boxes))
+        assertTrue(watch.changed(sample(-1),230,boxes))
+    }
+
+    @Test fun sharedPaddingDoesNotCountAsBothLabelsAppearing(){
+        val watch=ScreenWatch(sample())
+        val boxes=listOf(PixelRegion(195,590,438,653),PixelRegion(398,590,615,653))
+        watch.present(100,0,2)
+        assertFalse(watch.changed(sample(-1,210),140,boxes))
+        assertFalse(watch.changed(sample(-1,210,extra=true),195,boxes))
+        assertTrue(watch.changed(sample(-1),230,boxes))
+    }
+
+    @Test fun aNewRowDoesNotHideAChangeInAnEarlierTranslation(){
+        val watch=ScreenWatch(sample())
+        val rows=listOf(PixelRegion(195,590,405,653),PixelRegion(405,590,615,653))
+        watch.present(100,0,1)
+        assertFalse(watch.changed(sample(-1),170,rows.take(1)))
+        watch.present(250,1,2)
+        assertTrue(watch.changed(sample(-1,210),270,rows))
+    }
+
     @Test fun secondChangeInsideSameResultIsNotHidden(){
         val watch=ScreenWatch(sample())
         val box=listOf(PixelRegion(190,580,430,660))

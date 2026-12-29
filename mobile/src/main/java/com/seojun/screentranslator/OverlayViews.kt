@@ -40,7 +40,8 @@ class SelectionView(context: Context,private val selected: (PixelRegion?)->Unit)
 class ResultOverlayView(
     context: Context,
     private val captureWidth: Int = 0,
-    private val captureHeight: Int = 0
+    private val captureHeight: Int = 0,
+    private val fullScreen: Boolean = false
 ): View(context) {
     private val screenOrigin=IntArray(2)
     var blocks: List<TranslationBlock> = emptyList()
@@ -48,7 +49,18 @@ class ResultOverlayView(
     var autoArea=false
     var outline:PixelRegion?=null
     var samples:List<Int?> = emptyList()
-    private val fullStyle=FullOverlayStyle(context)
+    private val fullStyle=FullOverlayStyle(context,fullScreen)
+    private var coverShader: BitmapShader? = null
+    private var coverOpacity = 1f
+    private val coverPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val filters = mutableMapOf<Int, ColorMatrixColorFilter>()
+
+    fun setCoverSource(bitmap: Bitmap?, opacity: Float) {
+        if (!fullStyle.cover || bitmap == null || opacity !in 0.5f..1f) return
+        coverOpacity = opacity
+        coverShader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        coverPaint.shader = coverShader
+    }
     private val edge=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;color=0xffd9a473.toInt()}
     private var flashUntil=0L
     fun flash(){flashUntil=android.os.SystemClock.elapsedRealtime()+350}
@@ -85,6 +97,7 @@ class ResultOverlayView(
             displayWidth=captureWidth.toFloat()
             displayHeight=captureHeight.toFloat()
         }
+        coverShader?.setLocalMatrix(Matrix().apply { setTranslate(offsetX,offsetY) })
         val sx=(if(displayWidth>0) displayWidth else width.toFloat())/imageWidth
         val sy=(if(displayHeight>0) displayHeight else height.toFloat())/imageHeight
         val remaining=flashUntil-android.os.SystemClock.elapsedRealtime()
@@ -108,7 +121,8 @@ class ResultOverlayView(
                 paint.color=color
                 canvas.drawRect(r,paint)
             }
-            r.inset(-5f,-4f)
+            if (fullStyle.cover) r.inset(-fullStyle.padding, -fullStyle.padding)
+            else r.inset(-5f,-4f)
             val available=max(46f,r.width()-8)
             r.right=r.left+available+8
             if(r.right>width)r.offset(width-r.right,0f)
@@ -128,7 +142,14 @@ class ResultOverlayView(
             r.bottom=max(r.bottom,r.top+layout.height+8)
             if(r.bottom>height)r.offset(0f,max(-r.top,height-r.bottom))
             hitBoxes.add(r to block)
-            canvas.drawRoundRect(r,7f,7f,paint)
+            if (coverShader == null) {
+                canvas.drawRoundRect(r,7f,7f,paint)
+            } else {
+                coverPaint.colorFilter = filters.getOrPut(paint.color) {
+                    ColorMatrixColorFilter(coverMatrix(paint.color,coverOpacity))
+                }
+                canvas.drawRoundRect(r,7f,7f,coverPaint)
+            }
             canvas.save();canvas.translate(r.left+4,r.centerY()-layout.height/2f);layout.draw(canvas);canvas.restore()
         }
     }

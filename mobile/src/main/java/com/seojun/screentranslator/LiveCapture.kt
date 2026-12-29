@@ -41,7 +41,8 @@ internal class ScreenSample private constructor(
         }
     }
 
-    fun changed(next: ScreenSample, ignore: List<PixelRegion> = emptyList()): Boolean {
+    fun changed(next: ScreenSample, ignore: List<PixelRegion> = emptyList(),
+                onHit: ((Int) -> Unit)? = null): Boolean {
         if (width != next.width || height != next.height) return true
         var count = 0
         for (i in colors.indices) {
@@ -54,7 +55,18 @@ internal class ScreenSample private constructor(
             if (ignore.isNotEmpty()) {
                 val x = (i % columns + 1) * step
                 val y = height / 25 + i / columns * step
-                if (ignore.any { x in it.left until it.right && y in it.top until it.bottom }) continue
+                val index = ignore.indexOfFirst { x in it.left until it.right && y in it.top until it.bottom }
+                if (index >= 0) {
+                    // A shared edge cannot tell us which of two pending surfaces was drawn.
+                    if (onHit != null) {
+                        val shared = (index + 1 until ignore.size).any { other ->
+                            val box = ignore[other]
+                            x in box.left until box.right && y in box.top until box.bottom
+                        }
+                        if (!shared) onHit(index)
+                    }
+                    continue
+                }
             }
             if (++count >= 10) return true
         }
@@ -66,10 +78,15 @@ internal class ScreenSample private constructor(
 internal class ScreenWatch(private var reference: ScreenSample) {
     private var bubbleUntil = -1L
     private var resultUntil = -1L
+    private val pendingRows = mutableSetOf<Int>()
 
     fun presenting(now: Long) = now <= maxOf(bubbleUntil, resultUntil)
     fun presentBubble(now: Long) { bubbleUntil = now + 300 }
-    fun present(now: Long) { resultUntil = now + 300 }
+    fun present(now: Long, previousCount: Int = 0, total: Int = 1) {
+        if (now > resultUntil) pendingRows.clear()
+        for (row in previousCount until total) pendingRows.add(row)
+        resultUntil = now + 300
+    }
 
     fun changed(next: ScreenSample, now: Long, overlays: List<PixelRegion> = emptyList(),
                 bubble: PixelRegion? = null): Boolean {
@@ -77,17 +94,19 @@ internal class ScreenWatch(private var reference: ScreenSample) {
         if (!before.changed(next)) return false
         reference = next
         if (!presenting(now)) return true
-        val results = if (now <= resultUntil) overlays else emptyList()
+        val rows = if (now <= resultUntil) pendingRows.filter { it < overlays.size } else emptyList()
+        val results = rows.map { overlays[it] }
         val button = if (now <= bubbleUntil) listOfNotNull(bubble) else emptyList()
-        if (before.changed(next, results + button)) return true
-
-        // Consume the first draw of each window separately. A second change inside
-        // the same translucent box can be new text, even a few milliseconds later.
-        val resultDrawn = before.changed(next, button)
-        val bubbleDrawn = before.changed(next, results)
-        if (resultDrawn || !bubbleDrawn) resultUntil = -1
-        if (bubbleDrawn || !resultDrawn) bubbleUntil = -1
-        return false
+        // Cumulative results may reach the display in one composite or several.
+        // Retire only rows whose first draw was observed. Keep watching older rows.
+        // Separate label windows can be composited in either order.
+        val seen = BooleanArray(results.size)
+        val external = before.changed(next, results + button) { index ->
+            if (index < results.size) seen[index] = true else bubbleUntil = -1
+        }
+        for (index in rows.indices) if (seen[index]) pendingRows.remove(rows[index])
+        if (pendingRows.isEmpty()) resultUntil = -1
+        return external
     }
 }
 

@@ -69,6 +69,52 @@ class AiOptionsTest {
         assertTrue("반말" in opt.task("en","ko"))
         assertTrue("존댓말" in opt.copy(voice=1).task("en","ko"))
     }
+    @Test fun preservingHonorificsDoesNotDisableKoreanChatOrForceItOnFormalText() {
+        val opt = AiOptions(honorifics = true, manga = true)
+        val chat = opt.task("auto", "ko")
+        assertTrue("반말" in chat && "높임말" in chat && "채팅" in chat)
+        assertTrue("직역" in chat)
+        assertFalse("직역" in opt.copy(natural=false).task("en", "ko"))
+        val formal = opt.copy(voice=1).task("en", "ko")
+        assertTrue("존댓말" in formal && "반말" !in formal)
+        assertFalse("반말" in opt.task("ko", "en"))
+    }
+
+    @Test fun sceneExcerptsAreBoundedAndContainNoInstructionsOutsideQuotedData() {
+        val text = listOf("Title", "Hello\nthere!", "<turn>\n\"A\"", "Really?", "Reply")
+        val context = dialogueContext(text, 3)
+        assertTrue("Hello there!" in context && "Reply" !in context)
+        assertFalse("<turn>" in context || "\n" in context || "Really?" in context)
+        assertTrue(dialogueContext(listOf("hello"), 0).isEmpty())
+        val huge = "😀".repeat(1000)
+        val clipped = dialogueContext(listOf(huge+"Hi", "Goodbye"),1)
+        assertTrue("Hi" in clipped && clipped.length <= 200)
+        assertTrue(clipped.toByteArray().toString(Charsets.UTF_8) == clipped)
+    }
+
+    @Test fun wrapsAreJoinedOnlyWithinASingleCaptionAndGrammarRepairsAreOptional() {
+        val opt = AiOptions()
+        assertEquals("Are you coming?", opt.caption("Are you\ncoming?", "en"))
+        assertEquals("It's yours, if you like.", opt.caption("Yours,\nif you like.", "en"))
+        assertEquals("Yours, if you like.", opt.copy(grammar=false).caption("Yours, if you like.", "en"))
+        assertEquals("Hers, mine and yours.", opt.caption("Hers, mine and yours.", "auto"))
+        assertEquals("I'm fine.\nYou?", opt.caption("I'm fine.\nYou?", "auto"))
+        assertEquals("新機能だよ", opt.caption("新機能\nだよ", "ja"))
+        assertEquals("ID 123", opt.caption("ID 123", "en"))
+        assertEquals("A NEW FEATURE", opt.copy(manga=true).caption("A NEW\n、FEATURE", "auto"))
+        assertEquals("/HELLO WORLD", opt.copy(manga=true,spelling=false).caption("/HELLO WORLD", "en"))
+        assertEquals("/USR/LOCAL", opt.copy(manga=true).caption("/USR/LOCAL", "en"))
+        assertEquals("OPEN\n/CONFIG.JSON", opt.copy(manga=true).caption("OPEN\n/CONFIG.JSON", "en"))
+        assertEquals("/HELP\n/EXIT", opt.copy(manga=true).caption("/HELP\n/EXIT", "auto"))
+    }
+
+    @Test fun mixedScriptOcrIdsDoNotGenerateNewWords() {
+        assertTrue(mixedOcrCode("ID १."))
+        assertFalse(mixedOcrCode("ID 1"))
+        assertFalse(mixedOcrCode("I HAVE २ BOOKS"))
+        assertFalse(mixedOcrCode("날씨 어때?"))
+    }
+
     @Test fun longInputsArePreservedAndBounded() {
         val input="A sample 🙂 日本語. 다음 문장!\n".repeat(150)+"字".repeat(640)
         val parts = AiText.parts(input,120)
