@@ -92,7 +92,7 @@ internal class Dashboard(
             elevation=dp(4).toFloat();isOutsideTouchable=true
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         }
-        for(name in listOf("컬렉션","앱 공유","도움말")) panel.addView(txt(name,14).apply{
+        for(name in listOf("텍스트 번역","컬렉션","앱 공유","도움말")) panel.addView(txt(name,14).apply{
             setPadding(dp(12),0,0,0);gravity=Gravity.CENTER_VERTICAL;on{popup.dismiss();route(name)}
         },slot(-1,48))
         popup.showAsDropDown(anchor,0,-dp(24),Gravity.END)
@@ -149,11 +149,15 @@ internal class Dashboard(
         first.addView(languages(source,target))
         first.addView(row().apply{
             background=bg(inner,18)
-            addView(txt("AI 번역",15,ink,true).apply{
-                gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12),0,0,0);on{route("번역 엔진")}
+            val model=ModelStore.label(a)
+            val engine=if(ModelStore.selected(a)==null)"AI 모델 선택" else "AI 번역"
+            addView(txt("$engine · $model",15,ink,true).apply{
+                isSingleLine=true;ellipsize=android.text.TextUtils.TruncateAt.END
+                contentDescription="AI 모델 선택 · $model"
+                gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12),0,0,0);on{route("AI 모델")}
             },slot(0,-1,weight=1f))
             addView(pic(R.drawable.ref_settings,icons,16).apply{
-                contentDescription="Settings";on{route("AI 번역 설정")}
+                contentDescription="AI 번역 설정";on{route("AI 번역 설정")}
             },slot(52,52))
         },slot(-1,52,6))
         val active=HomeRules.mode(prefs.getInt("displayMode",0),prefs.getBoolean("wordPoint",false))

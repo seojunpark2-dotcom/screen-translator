@@ -25,6 +25,27 @@ fun bubbleArt(context:Context, name:String?=null):android.graphics.drawable.Draw
     }.getOrElse{context.getDrawable(R.drawable.ic_translate)!!}
 }
 
+internal data class CaptureProfile(
+    val source: String, val target: String, val script: String,
+    val smartLanguage: Boolean, val enhance: Boolean, val manga: Boolean, val words: Boolean,
+    val engine: String
+)
+
+/** Retain pixels only from the requested area. OCR boxes are in full-frame coordinates. */
+internal class CapturePixels(
+    private val profile: CaptureProfile,
+    private val bounds: PixelRegion,
+    private val pixels: IntArray
+) {
+    fun matches(other: CapturePixels): Boolean =
+        profile == other.profile && bounds == other.bounds && pixels.contentEquals(other.pixels)
+
+    fun sample(x: Int, y: Int): Int? {
+        if (x !in bounds.left until bounds.right || y !in bounds.top until bounds.bottom) return null
+        return pixels[(y - bounds.top) * bounds.width + x - bounds.left]
+    }
+}
+
 class CaptureService: Service(),android.hardware.SensorEventListener {
     private var drop:Point?=null
     private var lastShake=0L
@@ -106,7 +127,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             12->openPage("AI")
             13->selectArea(true)
             14->openPage("SETTINGS")
-            15->stopSelf()
+            15->stopTranslation()
             16->bubbleParams?.let { p->
                 p.x=if(p.x==0)max(0,captureWidth-p.width) else 0
                 prefs.edit().putInt("bubbleX",p.x).apply()
@@ -142,21 +163,28 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     private val session=CaptureSessionGate()
     private var captureWidth=1
     private var captureHeight=1
-    private var previousPixels: IntArray?=null
+    private var previousPixels: CapturePixels?=null
     private var previousBlocks: List<TranslationBlock>?=null
-    private var previousConfig=""
+    private var activeProfile: CaptureProfile?=null
     private var lastSaved=""
-    private val screenOff=object: BroadcastReceiver() { override fun onReceive(context: Context?,intent: Intent?) { stopSelf() } }
-    private val timeout=Runnable { if(pending.getAndSet(false)) { busy=false; showBubble(); toast("화면을 가져오지 못했습니다. 캡처 권한과 보안 화면 여부를 확인하세요."); scheduleNext() } }
+    private val settingsChanged=SharedPreferences.OnSharedPreferenceChangeListener { _,_ ->
+        if(!stopped && activeProfile?.let { it != profile() } == true) invalidateTranslation()
+    }
+    private val showProgress=Runnable {
+        if(!stopped && busy && processingFrame)showBubble()
+    }
+    private val screenOff=object: BroadcastReceiver() { override fun onReceive(context: Context?,intent: Intent?) { stopTranslation() } }
+    private val timeout=Runnable { if(pending.getAndSet(false)) finishFailure("화면을 가져오지 못했습니다. 캡처 권한과 보안 화면 여부를 확인하세요.") }
     private val repeat=Runnable { if(automatic)requestCapture() }
     private val projectionCallback=object: MediaProjection.Callback() {
-        override fun onStop() { stopSelf() }
+        override fun onStop() { stopTranslation() }
         override fun onCapturedContentResize(width: Int,height: Int) { if(width>0 && height>0 && !stopped) resize(width,height) }
     }
 
     override fun onCreate() {
         super.onCreate(); windows=getSystemService(WindowManager::class.java)
         prefs=getSharedPreferences("settings",MODE_PRIVATE); engine=TranslationEngine(this)
+        prefs.registerOnSharedPreferenceChangeListener(settingsChanged)
         worker=HandlerThread("capture-pixels").also { it.start() }; imageHandler=Handler(worker.looper)
         if(Build.VERSION.SDK_INT>=33) registerReceiver(screenOff,IntentFilter(Intent.ACTION_SCREEN_OFF),Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(screenOff,IntentFilter(Intent.ACTION_SCREEN_OFF))
@@ -164,7 +192,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     override fun onBind(intent: Intent?): IBinder?=null
     override fun onStartCommand(intent: Intent?,flags: Int,startId: Int): Int {
         when(intent?.action) {
-            "stop"->{ stopSelf();return START_NOT_STICKY }
+            "stop"->{ stopTranslation();return START_NOT_STICKY }
             "pause"->{ pauseCapture(true);return START_NOT_STICKY }
             "show"->{hidden=false;showBubble();return START_NOT_STICKY}
             "cancel"->{if(consent.accept(intent.getStringExtra("request")))pauseCapture(true);return START_NOT_STICKY}
@@ -287,7 +315,13 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     }
     private fun showBubble() {
         if(stopped || awaiting || hidden) return
-        bubble?.let { it.visibility=View.VISIBLE;it.text=if(busy) "…" else "";reveal();return }
+        bubble?.let {
+            it.visibility=View.VISIBLE
+            it.text=if(busy) "…" else ""
+            it.contentDescription=if(busy)"번역 중 · 눌러서 취소" else "화면 번역 플로팅 버튼"
+            reveal()
+            return
+        }
         val size=dp(prefs.getInt("bubbleSize",56).coerceIn(40,88))
         val view=TextView(this).apply {
             text="";textSize=23f;gravity=Gravity.CENTER;setTextColor(Color.WHITE)
@@ -297,7 +331,10 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         val p=params(size,size).apply { x=prefs.getInt("bubbleX",captureWidth-size).coerceIn(0,max(0,captureWidth-size));y=prefs.getInt("bubbleY",dp(270)).coerceIn(0,max(0,captureHeight-size)) }
         val gestures=GestureDetector(this,object: GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent)=true
-            override fun onSingleTapConfirmed(e: MotionEvent): Boolean { action(prefs.getInt("tap",2));return true }
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if(busy)pauseCapture(true) else action(prefs.getInt("tap",2))
+                return true
+            }
             override fun onDoubleTap(e: MotionEvent): Boolean { action(prefs.getInt("double",9));return true }
             override fun onLongPress(e: MotionEvent) { action(prefs.getInt("long",8)) }
         })
@@ -317,9 +354,9 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     if(prefs.getBoolean("fixedPoint",false)&&center.x in size..right){p.x=initialX;p.y=initialY}
                     windows.updateViewLayout(view,p)
                     prefs.edit().putInt("bubbleX",p.x).putInt("bubbleY",p.y).apply()
-                    if(!busy && prefs.getBoolean("dragTranslate",true) && center.x in size..right){
-                        main.removeCallbacks(repeat)
-                        automatic=false;selected=null;copying=false;drop=center;requestCapture()
+                    if(prefs.getBoolean("dragTranslate",true) && center.x in size..right){
+                        pauseCapture(false)
+                        selected=null;drop=center;requestCapture()
                     }
                 }
             }
@@ -388,11 +425,11 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             }
         }
         bar.addView(direction,LinearLayout.LayoutParams(0,-2,1f))
-        bar.addView(Button(this).apply{text="닫기";setTextColor(Color.BLACK);background=null;setOnClickListener{removeMenu()}})
+        bar.addView(Button(this).apply{text="닫기";setTextColor(Color.BLACK);background=null;setOnClickListener{pauseCapture(true)}})
         panel.addView(bar);panel.addView(entry);panel.addView(output);panel.addView(actions)
         val copy=Button(this).apply{
             text="복사";isEnabled=false;setOnClickListener{
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("번역",output.text));removeMenu()
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("번역",output.text));pauseCapture(true)
             }
         }
         val run=Button(this).apply{
@@ -400,9 +437,12 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                 val body=entry.text.toString().trim()
                 if(body.isNotEmpty()){
                     isEnabled=false;copy.isEnabled=false;direction.isEnabled=false;entry.isEnabled=false
-                    output.text="번역 중…"
+                    val requested=profile()
+                    activeProfile=requested
+                    output.text="${ModelStore.label(this@CaptureService)} 번역 중…"
                     fun display(result:String,ok:Boolean){
-                        if(menuView!==panel)return
+                        if(menuView!==panel || stopped)return
+                        if(requested!=profile()){invalidateTranslation();return}
                         output.text=result;copy.isEnabled=ok;isEnabled=true;direction.isEnabled=true;entry.isEnabled=true
                     }
                     engine.translate(body,if(reverse) lang else source,if(reverse) source else lang,{display(it,true)},{display(it,false)})
@@ -451,17 +491,52 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             if(minutes>0)main.postDelayed(autoStop,minutes*60000L)
         }
         processingFrame=false
+        main.removeCallbacks(showProgress)
         busy=true;main.removeCallbacks(repeat);removeResults();removeMenu();bubble?.visibility=View.GONE
         // Drain frames containing our old overlay, then wait for the compositor to remove it.
         pending.set(false)
         val token=session.current()
         main.postDelayed({ if(!stopped && session.accepts(token)) { pending.set(true);main.postDelayed(timeout,5000) } },250)
     }
+    private fun profile(): CaptureProfile {
+        val source=prefs.getString("source","auto")!!
+        val manga=prefs.getBoolean("mangaMode",true)
+        val script=prefs.getString("script","multi")!!
+        return CaptureProfile(
+            source,prefs.getString("target","ko")!!,
+            if(manga && source=="ja" && script=="multi")"ja" else script,
+            prefs.getBoolean("smartLanguage",false),prefs.getBoolean("enhance",false),
+            manga,prefs.getBoolean("wordPoint",false),engine.signature()
+        )
+    }
+    private fun cancelFrame() {
+        session.invalidate()
+        engine.cancelPending()
+        pending.set(false);busy=false;processingFrame=false
+        activeProfile=null;previousPixels=null;previousBlocks=null
+        main.removeCallbacks(showProgress);main.removeCallbacks(repeat);main.removeCallbacks(timeout)
+        subtitles.reset()
+    }
+    private fun invalidateTranslation() {
+        // Never turn an interrupted gesture into a full-screen request.
+        lastSaved=""
+        if(automatic){
+            cancelFrame()
+            removeResults()
+            // Retain the selected area and the original automatic stop deadline.
+            showBubble();scheduleNext()
+        }else{
+            val interrupted=busy || menuView!=null
+            pauseCapture(true)
+            if(interrupted)toast("번역 설정이 변경되었습니다. 다시 시도해 주세요.")
+        }
+    }
     private fun pauseCapture(show: Boolean, clearResults: Boolean = true) {
-        asking=false;startedAt=0L;subtitles.reset();main.removeCallbacks(autoStop)
-        drop=null;copying=false;automatic=false;pending.set(false);session.invalidate();busy=false
-        previousPixels=null;previousBlocks=null;previousConfig=""
-        main.removeCallbacks(repeat);main.removeCallbacks(timeout)
+        consent.cancel()
+        cancelFrame()
+        asking=false;startedAt=0L;main.removeCallbacks(autoStop)
+        drop=null;copying=false;automatic=false
+        lastSaved=""
         if(clearResults) removeResults()
         removeSelection();removeMenu()
         if(show) showBubble() else bubble?.visibility=View.GONE
@@ -474,15 +549,30 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         if(region!=null && (region.width<=0 || region.height<=0)){
             bitmap.recycle();pauseCapture(true);toast("영역을 다시 선택해 주세요.");return
         }
-        val source=prefs.getString("source","auto")!!;val target=prefs.getString("target","ko")!!;val script=if(prefs.getBoolean("mangaMode",true) && source=="ja" && prefs.getString("script","multi")=="multi")"ja" else prefs.getString("script","multi")!!
+        val requested=profile()
+        activeProfile=requested
+        val source=requested.source
+        val target=requested.target
+        val script=requested.script
+        // Settings can change on a worker before Android delivers the preferences listener.
+        fun current(): Boolean {
+            if(stopped || !session.accepts(token))return false
+            if(requested==profile())return true
+            invalidateTranslation()
+            return false
+        }
+        fun fail(reason:String){if(current())finishFailure(reason)}
         val point=drop;drop=null
         val copyMode=copying;copying=false
         val ask=asking;asking=false
+        val localAi=ModelStore.selected(this)!=null
+        if(localAi && !ask && !copyMode)main.postDelayed(showProgress,700)
         if(ask || copyMode || point!=null){
-            val word=point!=null && prefs.getBoolean("wordPoint",false)
-            fun fail(reason:String){if(!stopped && session.accepts(token))finishFailure(reason)}
+            val word=point!=null && requested.words
+            val width=bitmap.width;val height=bitmap.height
             engine.scan(bitmap,script,word,{raw->
-                if(stopped || !session.accepts(token))return@scan
+                bitmap.recycle()
+                if(!current())return@scan
                 if(raw.isEmpty()){fail("인식된 글자가 없습니다.");return@scan}
                 if(ask){
                     busy=false
@@ -490,27 +580,26 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     question=panel
                     panel.show(raw.joinToString("\n"){it.original}) { question=null;showBubble() }
                 }else if(point==null){
-                    present(raw,bitmap.width,bitmap.height,FloatingTools.Mode.COPY,source,target)
+                    present(raw,width,height,FloatingTools.Mode.COPY,source,target)
                 }else{
-                    val x=point.x.toFloat()*bitmap.width/captureWidth
-                    val y=point.y.toFloat()*bitmap.height/captureHeight
+                    val x=point.x.toFloat()*width/captureWidth
+                    val y=point.y.toFloat()*height/captureHeight
                     val best=raw.minBy{b->
                         val dx=max(0f,max(b.bounds.left-x,x-b.bounds.right))
                         val dy=max(0f,max(b.bounds.top-y,y-b.bounds.bottom))
                         dx*dx+dy*dy
                     }
                     fun translatePoint(language:String){
-                        if(stopped || !session.accepts(token))return
+                        if(!current())return
                         engine.translate(best.original,language,target,{meaning->
-                        if(!stopped && session.accepts(token)){
+                            if(!current())return@translate
                             val block=best.copy(translated=meaning)
-                            present(listOf(block),bitmap.width,bitmap.height,if(word)FloatingTools.Mode.WORD else FloatingTools.Mode.PHRASE,language,target)
+                            present(listOf(block),width,height,if(word)FloatingTools.Mode.WORD else FloatingTools.Mode.PHRASE,language,target)
                             autoSpeak(meaning,target)
                             if(prefs.getBoolean("saveHistory",true))record(block,language,target,false)
-                        }
                         },::fail)
                     }
-                    if(source=="auto" && word){
+                    if(source=="auto" && word && !localAi){
                         val row=raw.filter{it.bounds.centerY() in best.bounds.top..best.bounds.bottom}
                             .sortedBy{it.bounds.left}.joinToString(" "){it.original}
                         engine.sourceLanguage(row,::translatePoint,::fail)
@@ -519,22 +608,27 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             },::fail)
             return
         }
-        val config="$source:$target:$script:$point:${bitmap.width}:${bitmap.height}:$region"
+        val previous=previousPixels
         imageHandler.post {
-            val pixels=IntArray(bitmap.width*bitmap.height);bitmap.getPixels(pixels,0,bitmap.width,0,0,bitmap.width,bitmap.height)
-            val unchanged=previousConfig==config && previousPixels?.contentEquals(pixels)==true
+            val bounds=region ?: PixelRegion(0,0,bitmap.width,bitmap.height)
+            val buffer=IntArray(bounds.width*bounds.height)
+            bitmap.getPixels(buffer,0,bounds.width,bounds.left,bounds.top,bounds.width,bounds.height)
+            val pixels=CapturePixels(requested,bounds,buffer)
+            val unchanged=previous?.matches(pixels)==true
             main.post result@ {
-                if(stopped || !session.accepts(token)) { bitmap.recycle();return@result }
+                if(!current()) { bitmap.recycle();return@result }
                 if(unchanged && previousBlocks!=null) {
                     displayResults(previousBlocks!!,bitmap.width,bitmap.height)
                     bitmap.recycle();return@result
                 }
                 val clipped=if(region!=null) Bitmap.createBitmap(bitmap,region.left,region.top,region.width,region.height) else bitmap
                 val fullWidth=bitmap.width;val fullHeight=bitmap.height
+                if(clipped!==bitmap)bitmap.recycle()
                 engine.recognize(clipped,script,source,target,{ blocks ->
-                    if(stopped || !session.accepts(token)) return@recognize
+                    clipped.recycle()
+                    if(!current())return@recognize
                     val positioned=blocks.filter{it.original.trim()!=it.translated.trim()}.map { it.copy(bounds=Rect(it.bounds).apply { offset(region?.left ?: 0,region?.top ?: 0) }) }
-                    previousPixels=pixels;previousConfig=config;previousBlocks=positioned
+                    previousPixels=pixels;previousBlocks=positioned
                     changedAt=SystemClock.elapsedRealtime()
                     if(!automatic)autoSpeak(positioned.joinToString(" "){it.translated},target)
                     displayResults(positioned,fullWidth,fullHeight)
@@ -542,7 +636,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     if(text.isNotBlank() && text!=lastSaved && prefs.getBoolean("saveHistory",true) && (!automatic || region==null || prefs.getBoolean("areaHistory",true))) {
                         lastSaved=text;imageHandler.post { HistoryStore(this).use { store -> store.add(text,positioned.joinToString("\n") { it.translated },source,target) } }
                     }
-                },{ message -> if(!stopped && session.accepts(token)) { previousPixels=null;previousBlocks=null;finishFailure(message) } })
+                },::fail)
             }
         }
     }
@@ -594,7 +688,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         else {
             val view=ResultOverlayView(this,captureWidth,captureHeight).apply { this.blocks=blocks;imageWidth=width;imageHeight=height
                 autoArea=automatic && selected!=null
-                samples=blocks.map{b->previousPixels?.getOrNull(b.bounds.top.coerceIn(0,height-1)*width+b.bounds.left.coerceIn(0,width-1))}
+                samples=blocks.map{b->previousPixels?.sample(b.bounds.left,b.bounds.top)}
                 if(automatic && selected==null)alpha=prefs.getInt("globalOpacity",100).coerceIn(10,100)/100f
                 if(autoArea && !prefs.getBoolean("areaHideRect",false))outline=selected
                 if(automatic && !autoArea && prefs.getBoolean("globalFlash",true) && SystemClock.elapsedRealtime()-changedAt<250)flash()
@@ -647,14 +741,27 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         showBubble();scheduleNext()
     }
     private fun scheduleNext() { main.removeCallbacks(repeat);if(automatic && !stopped) main.postDelayed(repeat,prefs.getInt("interval",3).coerceIn(2,15)*1000L) }
-    private fun finishFailure(message: String) { busy=false;automatic=false;pending.set(false);main.removeCallbacks(timeout);toast(message);showBubble() }
+    private fun finishFailure(message: String) {
+        val repeating=automatic
+        pauseCapture(true)
+        toast(if(repeating)"자동 번역 중지 · $message" else message)
+    }
     private fun toast(message: String) { Toast.makeText(this,message,Toast.LENGTH_LONG).show() }
     private fun remove(view: View?) { if(view!=null) try { windows.removeView(view) } catch(_: IllegalArgumentException) { android.util.Log.d("ScreenTranslator","Overlay already detached") } }
     private fun removeResults() { question?.close();question=null;remove(controls);controls=null;remove(resultView);resultView=null;remove(tools);tools=null;speechRevision++;speech?.stop() }
     private fun removeSelection() { remove(selectionView);selectionView=null }
     private fun removeMenu() { remove(menuView);menuView=null }
+    private fun stopTranslation() {
+        if(stopped)return
+        // stopSelf() can return before onDestroy. Reject queued frames immediately.
+        stopped=true
+        pauseCapture(false)
+        stopSelf()
+    }
     override fun onDestroy() {
         stopped=true;consent.cancel();setRunning(false);pending.set(false);session.invalidate();main.removeCallbacksAndMessages(null)
+        prefs.unregisterOnSharedPreferenceChangeListener(settingsChanged)
+        engine.cancelPending()
         speech?.shutdown();speech=null
         getSystemService(android.hardware.SensorManager::class.java).unregisterListener(this)
         unregisterReceiver(screenOff);removeResults();removeSelection();removeMenu();remove(bubble);bubble=null

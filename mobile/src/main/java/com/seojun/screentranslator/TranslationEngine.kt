@@ -23,13 +23,75 @@ import java.util.concurrent.TimeUnit
 
 data class TranslationBlock(val original: String, val translated: String, val bounds: Rect)
 
-internal fun readTerms(settings: android.content.SharedPreferences): Map<String, String> {
-    val data = org.json.JSONObject(settings.getString("glossary", "{}") ?: "{}")
+internal fun readTerms(settings: android.content.SharedPreferences): Map<String, String> =
+    decodeTerms(settings.getString("glossary", "{}") ?: "{}")
+
+internal fun languagePacksChanged(settings: android.content.SharedPreferences) {
+    settings.edit().putString("languagePackRevision", java.util.UUID.randomUUID().toString()).apply()
+}
+
+internal fun <T> Task<T>.trackPacks(settings: android.content.SharedPreferences): Task<T> =
+    addOnSuccessListener { languagePacksChanged(settings) }
+
+/** Prefer Hangul OCR over a longer Latin misreading of the same Korean UI label. */
+internal fun mostlyKorean(text: String): Boolean {
+    val korean = text.count { it in '가'..'힣' }
+    return korean > 0 && korean * 2 > text.count { it.isLetter() }
+}
+
+internal fun koreanLabel(text: String): Boolean =
+    mostlyKorean(text) && text.lineSequence().all { line ->
+        line.none { it.isLetter() } || (line.any { it in '가'..'힣' } &&
+            line.replace(Regex("\\bAI\\b"), "").none { it.isLetter() && it !in '가'..'힣' && it !in 'ㄱ'..'ㅣ' })
+    }
+
+internal fun translateMixedBlock(text: String, terms: Glossary, translate: (String) -> String): String =
+    text.lines().joinToString("\n") { line ->
+        if (koreanLabel(line)) terms.translate(line) { it } else translate(line)
+    }
+
+internal fun ocrCandidates(blocks: List<Pair<String,Rect>>, koreanOutput: Boolean): List<Pair<String,Rect>> {
+    val ordered = blocks.sortedWith(compareByDescending<Pair<String,Rect>> {
+        koreanOutput && mostlyKorean(it.first)
+    }.thenByDescending { it.first.length })
+    val result = mutableListOf<Pair<String,Rect>>()
+    for (block in ordered) {
+        val box = block.second
+        if (result.none { (_, previous) ->
+            val intersection = Rect(previous)
+            intersection.intersect(box) && intersection.width().toLong() * intersection.height() >
+                minOf(previous.width().toLong() * previous.height(), box.width().toLong() * box.height()) * 0.65
+        }) result.add(block)
+    }
+    return result
+}
+
+/** No network or pack preparation. A missing pack or a failed draft leaves the original intact. */
+internal fun translationInput(
+    text: String, source: String, target: String, useDraft: Boolean, consent: Boolean,
+    detect: (String) -> String, installed: () -> Set<String>, translate: (String, String) -> String
+): String {
+    if (!useDraft || !consent || text.isBlank()) return text
+    return try {
+        val from = if (source == "auto") detect(text) else source
+        if (from == target) return text
+        val available = installed() + "en"
+        if (from !in available || target !in available) return text
+        val draft = translate(from, target)
+        if (draft.isBlank() || draft == text) text else "Original: $text\nDraft: $draft\nTranslation:"
+    } catch (_: Exception) { text }
+}
+
+private fun decodeTerms(json: String): Map<String, String> {
+    val data = org.json.JSONObject(json)
     return data.keys().asSequence().associateWith { data.getString(it) }
 }
 
 /** All ML work is serialized off the UI thread. No input content is sent to a server. */
-class TranslationEngine(context: Context) : AutoCloseable {
+class TranslationEngine internal constructor(
+    context: Context,
+    private val localGenerator: ((String, String, () -> Boolean) -> String)? = null
+) : AutoCloseable {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -69,40 +131,114 @@ class TranslationEngine(context: Context) : AutoCloseable {
         }
     }
 
-    private fun prepare(client: Translator) {
+    private fun prepare(client: Translator, explicitDownload: Boolean = false) {
         if (!prefs.getBoolean("modelConsent", false)) {
             throw IllegalStateException("설정에서 번역 모델 다운로드에 동의한 후 다시 시도하세요.")
         }
         val conditions = DownloadConditions.Builder().apply {
             if (prefs.getBoolean("wifiOnly", true)) requireWifi()
         }.build()
-        awaitTask(client.downloadModelIfNeeded(conditions), 180)
+        val task = client.downloadModelIfNeeded(conditions)
+        if (explicitDownload) task.trackPacks(prefs)
+        awaitTask(task, 180)
+    }
+
+    private val app = context.applicationContext
+    private val generation = java.util.concurrent.atomic.AtomicInteger()
+    private var workerToken = 0
+    private var workerSettings = ""
+    private var options = AiOptions()
+    private var aiEnabled = false
+    private var terms = Glossary(emptyMap())
+    private var draftLanguages: Set<String>? = null
+    private var useDraft = false
+
+    // Small models sometimes change key nouns. A local language pack can anchor the rewrite.
+    // Never ask ML Kit to fetch anything when the user chose an AI model.
+    private fun installedPacks() = draftLanguages ?: awaitTask(
+        com.google.mlkit.common.model.RemoteModelManager.getInstance()
+            .getDownloadedModels(TranslateRemoteModel::class.java), 5
+    ).map { it.language }.toSet().also { draftLanguages = it }
+
+    // Derive the key and the values from the same atomic SharedPreferences snapshot.
+    private class Request(p: Map<String,*>) {
+        val options = AiOptions.from(p)
+        val glossary = p["glossary"] as? String ?: "{}"
+        val useModel = !((p["modelId"] as? String).isNullOrBlank())
+        val key = listOf(p["modelRevision"], p["modelId"], p["modelConsent"], p["languagePackRevision"], options, glossary, p["source"],
+            p["target"], p["script"], p["smartLanguage"], p["enhance"]).joinToString("\u0000")
+    }
+    fun signature(): String = Request(prefs.all).key
+
+    fun cancelPending() { generation.incrementAndGet() }
+
+    private fun checkCurrent() {
+        check(!closed && generation.get() == workerToken) { "요청이 취소되었습니다." }
+        check(workerSettings == signature()) { "번역 설정이 바뀌었습니다. 다시 시도해 주세요." }
     }
 
     private fun translateNow(text: String, source: String, target: String): String {
+        checkCurrent()
         if (text.isBlank()) return ""
-        val glossary = Glossary(readTerms(prefs))
-        // Detect the entire sentence once, even if a protected name splits it into fragments.
-        val actual by lazy { if (source == "auto") detect(text) else source }
-        val client by lazy { translator(actual, target).also(::prepare) }
-        return glossary.translate(text) { fragment ->
-            if (closed) throw IllegalStateException("처리가 종료되었습니다.")
-            if (actual == target) fragment
-            else cache.get(fragment, actual, target) ?: awaitTask(client.translate(fragment), 90)
-                .also { cache.put(fragment, actual, target, it) }
+        val actual by lazy { if (source == "auto" && !aiEnabled) detect(text) else source }
+        val client by lazy { translator(actual, target).also { prepare(it) } }
+        return terms.translate(text) { fragment ->
+            checkCurrent()
+            if (actual == target || fragment.none { it.isLetter() }) fragment
+            else cache.get(fragment, actual, target) ?: run {
+                val value = if (aiEnabled) {
+                    val task = options.task(actual,target)
+                    val current = workerToken
+                    AiText.parts(fragment, 280).joinToString(" ") { part ->
+                        checkCurrent()
+                        val cancelled = { closed || generation.get() != current }
+                        val input = part.trim()
+                        val body = translationInput(input,actual,target,useDraft,
+                            prefs.getBoolean("modelConsent",false), ::detect, ::installedPacks) { from, to ->
+                            awaitTask(translator(from,to).translate(input), 15)
+                        }
+                        if (input.isBlank()) "" else localGenerator?.invoke(task,body,cancelled)
+                            ?: OnDeviceAi.generate(app,task,body,cancelled)
+                    }.trim()
+                } else awaitTask(client.translate(fragment), 90)
+                checkCurrent()
+                cache.put(fragment, actual, target, value)
+                value
+            }
         }
     }
 
-    private fun <T> submit(done: (T) -> Unit, failed: (String) -> Unit, action: () -> T) {
+    private fun <T> submit(done: (T) -> Unit, failed: (String) -> Unit, packDownload: Boolean = false, action: () -> T) {
         if (closed) return
+        val token = generation.get()
+        val request = Request(prefs.all)
+        val snapshot = request.key
         worker.execute {
-            if(closed) return@execute
+            if(closed || token != generation.get()) return@execute
             try {
+                workerToken = token
+                if (workerSettings != snapshot) {
+                    cache.clear()
+                    options = request.options
+                    terms = Glossary(decodeTerms(request.glossary))
+                    aiEnabled = request.useModel
+                    draftLanguages = null
+                    useDraft = aiEnabled && localGenerator == null &&
+                        ModelStore.selected(app)?.name?.startsWith("qwen",ignoreCase = true) == true
+                    workerSettings = snapshot
+                }
+                checkCurrent()
                 val result = action()
-                main.post { if (!closed) done(result) }
+                main.post {
+                    if (!closed && generation.get() == token) {
+                        if (packDownload || signature() == snapshot) done(result)
+                        else failed("번역 설정이 바뀌었습니다. 다시 시도해 주세요.")
+                    }
+                }
             } catch (e: Exception) {
-                val reason = e.cause?.message ?: e.message ?: "처리에 실패했습니다. 다시 시도하세요."
-                main.post { if (!closed) failed(reason) }
+                val reason = if(aiEnabled) e.message ?: "AI 번역 실패"
+                    else e.cause?.message ?: e.message ?: "처리에 실패했습니다. 다시 시도하세요."
+                main.post { if (!closed && generation.get() == token) failed(reason) }
             }
         }
     }
@@ -114,9 +250,9 @@ class TranslationEngine(context: Context) : AutoCloseable {
         submit(done,failed){detect(text)}
 
     fun download(source: String, target: String, done: (String) -> Unit, failed: (String) -> Unit) =
-        submit(done, failed) {
+        submit(done, failed, packDownload = true) {
             require(source != "auto") { "다운로드할 원본 언어를 먼저 선택하세요." }
-            if (source != target) prepare(translator(source, target))
+            if (source != target) prepare(translator(source, target), explicitDownload = true)
             "오프라인 번역 준비 완료"
         }
 
@@ -135,14 +271,14 @@ class TranslationEngine(context: Context) : AutoCloseable {
         val scripts = if (script == "multi") listOf("latin", "ko", "ja", "zh", "hi") else listOf(script)
         val blocks = mutableListOf<Pair<String, Rect>>()
         for (strip in PageGeometry.strips(bitmap.height)) {
-            if (closed) throw IllegalStateException("처리가 종료되었습니다.")
+            checkCurrent()
             val tile = Bitmap.createBitmap(bitmap, 0, strip.first, bitmap.width, strip.last - strip.first + 1)
             val scale=if(prefs.getBoolean("enhance",false) && tile.width<=1400 && tile.height<=2000) 2 else 1
             val input=if(scale==1)tile else Bitmap.createScaledBitmap(tile,tile.width*scale,tile.height*scale,true)
             val image = InputImage.fromBitmap(input, 0)
             // On timeout the native task still owns tile; do not recycle it in a finally block.
             for (alphabet in scripts) {
-                if (closed) throw IllegalStateException("처리가 종료되었습니다.")
+                checkCurrent()
                 val recognized = awaitTask(recognizer(alphabet).process(image), 60)
                 for (block in recognized.textBlocks) {
                     fun add(text:String, box:Rect?) {
@@ -162,15 +298,16 @@ class TranslationEngine(context: Context) : AutoCloseable {
         val inferred = if(!raw && inferLanguage && blocks.isNotEmpty()) {
             try{detect(blocks.take(40).joinToString(" "){it.first}.take(700))}catch(_:IllegalArgumentException){null}
         } else null
-        for ((text, box) in blocks.sortedByDescending { it.first.length }) {
-            if (closed) throw IllegalStateException("처리가 종료되었습니다.")
-            if (accepted.any { prior ->
-                val intersection = Rect(prior.bounds)
-                intersection.intersect(box) && intersection.width().toLong() * intersection.height() >
-                    minOf(prior.bounds.width().toLong() * prior.bounds.height(), box.width().toLong() * box.height()) * 0.65
-            }) continue
+        val koreanOutput = !raw && aiEnabled && target == "ko"
+        for ((text, box) in ocrCandidates(blocks, koreanOutput)) {
+            checkCurrent()
             if(raw){accepted.add(TranslationBlock(text,"",Rect(box)));continue}
-            val fallback = if(source == "auto") target else source
+            if (koreanOutput && text.any { it in '가'..'힣' }) {
+                val translated = translateMixedBlock(text, terms) { translateNow(it, source, target) }
+                accepted.add(TranslationBlock(text, translated, Rect(box)))
+                continue
+            }
+            val fallback = if(source == "auto" && !aiEnabled) target else source
             val lang=if(inferLanguage) {
                 if(text.none { it.isLetter() })target
                 else if(text.length<14 && inferred!=null)inferred
@@ -184,6 +321,7 @@ class TranslationEngine(context: Context) : AutoCloseable {
     override fun close() {
         if(closed) return
         closed = true
+        cancelPending()
         // A timed-out await does not cancel its ML task. Dispose only after the tasks actually finish.
         worker.execute {
             val tasks=synchronized(activeTasks) { activeTasks.toList() }

@@ -176,6 +176,7 @@ internal class SettingsPanels(
         body.add(title,bottom = 20)
         link("번역 기록", "이 기기에 저장한 번역")
         section("일반")
+        link("AI 모델", "다운로드 및 선택 · ${ModelStore.label(activity)}")
         link("AI 번역 설정", "문체, 호칭 및 텍스트 수정")
         link("이름 및 용어", "이름과 용어의 번역을 고정하여 모든 번역에 적용")
         link("간단한 모드 스타일", "인식 결과의 배경색과 텍스트색상 설정")
@@ -216,31 +217,26 @@ internal class SettingsPanels(
     private val styles = listOf("채팅", "일상", "비즈니스", "만화", "문학", "학술")
     private val voices = listOf("대화체로", "격식 있게", "친근하게", "간결하게", "원문에 충실하게")
 
-    fun aiInstructions(): String = buildString {
-        if (prefs.getBoolean("aiSpelling", true)) append(" Correct OCR and spelling errors.")
-        if (prefs.getBoolean("aiGrammar", true)) append(" Correct grammatical errors and word order.")
-        if (prefs.getBoolean("aiNatural", true)) append(" Use natural fluent phrasing.")
-        if (prefs.getBoolean("aiHonorifics", false)) append(" Preserve honorifics and forms of address.")
-        append(" 번역 스타일은 ").append(styles[prefs.getInt("aiStyle", 0).coerceIn(styles.indices)])
-        append(", 표현은 ").append(voices[prefs.getInt("aiVoice", 0).coerceIn(voices.indices)]).append(". ")
-        append(prefs.getString("aiCustom", "").orEmpty())
-    }
-
     private fun aiSettings() {
         body.add(Space(activity), 16)
+        link("AI 모델", "다운로드 및 선택 · ${ModelStore.label(activity)}")
+        val notice = if (ModelStore.selected(activity) == null)
+            "지금은 기본 번역을 사용합니다. AI 모델을 선택하면 아래 설정이 화면·만화·텍스트 번역에 적용됩니다."
+        else "아래 설정은 다음 AI 번역부터 적용됩니다. 모델과 문맥에 따라 결과가 달라질 수 있습니다."
+        body.add(textLabel(notice,13,muted), bottom = 14)
         toggle("aiSpelling", "오타 자동 수정", "인식된 텍스트에 오타가 발견되면, 번역은 이를 수정하려고 시도합니다.", true)
         toggle("aiGrammar", "문법 및 문장 순서 자동 수정", "인식된 텍스트에 문법 오류나 문장 순서 문제가 발견되면, 번역은 이를 수정하려고 시도합니다.", true)
         toggle("aiNatural", "번역을 유창하게 만들기", "더 나은 가독성을 위해 번역을 더 유창하고 자연스럽게 최적화합니다.", true)
         choice("aiStyle", "번역 스타일", "더 자연스럽고 맥락에 맞는 번역을 위해 AI의 표현과 어조를 조정합니다.", styles)
-        choice("aiVoice", "번역 표현", "Choose how the translation is worded", voices)
-        toggle("aiHonorifics", "원문 방식 유지", "Keep forms of address and honorifics from the original text")
-        card("맞춤 요청", "Add instructions shared by all translations") {
+        choice("aiVoice", "번역 표현", "번역문에 사용할 말투를 선택하세요.", voices)
+        toggle("aiHonorifics", "원문 방식 유지", "원문의 호칭과 높임말을 유지합니다.")
+        card("맞춤 요청", "모든 AI 번역에 적용할 추가 지시를 작성하세요.") {
             val input = field("번역할 때 반영할 지시 사항", prefs.getString("aiCustom", "").orEmpty(), 500)
             AlertDialog.Builder(activity).setTitle("맞춤 요청").setView(input)
                 .setPositiveButton("저장") { _, _ -> prefs.edit().putString("aiCustom",input.text.toString().trim()).apply() }
                 .setNegativeButton("취소",null).show()
         }
-        body.add(textLabel("로컬 AI 번역을 요청할 때 이 설정과 맞춤 요청을 함께 보냅니다.",13,muted))
+        body.add(textLabel("AI 모델은 이 기기에서 실행됩니다. 긴 글은 나누어 처리합니다.",13,muted))
     }
 
     private fun field(label: String, content: String, limit: Int) = EditText(activity).apply {

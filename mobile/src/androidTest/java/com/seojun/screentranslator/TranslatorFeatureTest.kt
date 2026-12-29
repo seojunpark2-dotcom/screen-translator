@@ -75,9 +75,10 @@ class TranslatorFeatureTest {
         }
     }
 
-    @Test fun realOcrToKorean(){
+    @Test fun realOcrToKorean() = withIsolatedSettings { isolated, local ->
         val prefs=ctx.getSharedPreferences("settings",0)
         assumeTrue(prefs.getBoolean("modelConsent",false))
+        local.edit().putBoolean("modelConsent",true).putBoolean("wifiOnly",true).apply()
         val bitmap=Bitmap.createBitmap(1100,240,Bitmap.Config.ARGB_8888)
         Canvas(bitmap).apply{
             drawColor(Color.WHITE)
@@ -86,7 +87,7 @@ class TranslatorFeatureTest {
         val done=CountDownLatch(1)
         var result:List<TranslationBlock>?=null
         var error:String?=null
-        val engine=TranslationEngine(ctx)
+        val engine=TranslationEngine(isolated)
         try{
             engine.recognize(bitmap,"latin","en","ko",{result=it;done.countDown()},{error=it;done.countDown()})
             assertTrue(done.await(200,TimeUnit.SECONDS))

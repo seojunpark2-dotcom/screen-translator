@@ -180,7 +180,7 @@ class ReaderActivity : Activity() {
         }
         fun request(work: () -> Unit){
             val prefs=getSharedPreferences("settings",MODE_PRIVATE)
-            if(prefs.getBoolean("modelConsent",false))work()
+            if(ModelStore.selected(this)!=null || prefs.getBoolean("modelConsent",false))work()
             else AlertDialog.Builder(this).setMessage("기기 번역을 위해 필요한 Google 언어 모델을 다운로드할까요?")
                 .setNegativeButton("취소",null).setPositiveButton("동의"){_,_->prefs.edit().putBoolean("modelConsent",true).apply();work()}.show()
         }

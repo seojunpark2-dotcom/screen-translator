@@ -18,6 +18,7 @@ internal fun withIsolatedSettings(test: (Context, SharedPreferences) -> Unit) {
     val base = InstrumentationRegistry.getInstrumentation().targetContext
     val prefs = base.getSharedPreferences(name, 0)
     val ctx = object : ContextWrapper(base) {
+        override fun getApplicationContext(): Context = this
         override fun getSharedPreferences(key: String, mode: Int): SharedPreferences =
             if (key == "settings") prefs else super.getSharedPreferences(key, mode)
     }

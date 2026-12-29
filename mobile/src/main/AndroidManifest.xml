@@ -16,6 +16,7 @@
         </activity>
         <activity android:name=".CaptureConsentActivity" android:theme="@android:style/Theme.Translucent.NoTitleBar" android:exported="false" android:excludeFromRecents="true" />
         <activity android:name=".MangaActivity" android:exported="false" />
+        <activity android:name=".ModelActivity" android:exported="false" />
         <service android:name=".CaptureService" android:exported="false" android:foregroundServiceType="mediaProjection" />
             <activity android:name=".ReaderActivity" android:exported="false"/>
         <service android:name=".TranslatorTile" android:exported="true" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:icon="@drawable/ic_translate" android:label="텍스트 번역">
