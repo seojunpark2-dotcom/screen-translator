@@ -56,12 +56,15 @@ internal class AssistantClient(context: Context) {
 
     fun run(
         task: String, text: String, previous: List<Pair<String,String>> = emptyList(),
-        chat: Boolean = false, prefix: String = ""
+        chat: Boolean = false, prefix: String = "", languages: TranslationPair? = null
     ): String {
         require(text.isNotBlank()) { "인식한 내용이 없습니다." }
         require(text.length <= 15000) { "본문을 15,000자 이하로 나눠 주세요." }
-        check(ModelStore.selected(app) != null) { "설정에서 AI 모델을 다운로드하고 선택하세요." }
-        val revision = ModelStore.revision(app)
+        val selection = ModelStore.selection(app)
+        check(selection.file != null) { "설정에서 AI 모델을 다운로드하고 선택하세요." }
+        check(!selection.translationOnly || languages != null) { ModelInput.ASSISTANT_NOTICE }
+        check(!ModelInput.isTranslateGemma(selection.file.name)) { ModelInput.STYLE_NOTICE }
+        val revision = selection.revision
         val budget = minOf(950, 1450 - task.toByteArray().size - prefix.toByteArray().size)
         require(budget >= 160) { "맞춤 요청이나 질문을 줄여 주세요." }
         val chunks = if (chat) listOf(AssistantInput.chat(text, previous, budget))
@@ -72,7 +75,7 @@ internal class AssistantClient(context: Context) {
         }
         return chunks.joinToString("\n") { part ->
             ensureCurrent()
-            val result = OnDeviceAi.generate(app, task, prefix + part).trim()
+            val result = OnDeviceAi.generate(app, task, prefix + part, languages = languages).trim()
             ensureCurrent()
             check(result.isNotEmpty()) { "AI 응답이 비어 있습니다." }
             result

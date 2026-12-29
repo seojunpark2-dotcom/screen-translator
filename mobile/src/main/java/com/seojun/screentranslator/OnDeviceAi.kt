@@ -61,10 +61,9 @@ internal object OnDeviceAi {
         check(Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) { "AI 모델은 64비트 기기가 필요합니다." }
         val dir = cacheDir(ctx, file)
         check(dir.isDirectory || dir.mkdirs()) { "AI 모델 캐시 폴더를 만들 수 없습니다." }
-        val small = file.name.contains("1280")
         val config = EngineConfig(
             modelPath = file.absolutePath, backend = Backend.CPU(),
-            cacheDir = dir.absolutePath, maxNumTokens = if (small) 1280 else 2048
+            cacheDir = dir.absolutePath, maxNumTokens = 2048
         )
         return Engine(config).also {
             it.initialize()
@@ -73,11 +72,13 @@ internal object OnDeviceAi {
         }
     }
 
-    fun generate(context: Context, task: String, text: String, cancelled: () -> Boolean = { false }): String {
+    fun generate(context: Context, task: String, text: String, cancelled: () -> Boolean = { false },
+                 languages: TranslationPair? = null): String {
         check(Looper.myLooper() != Looper.getMainLooper())
         val ctx = context.applicationContext
         val generation = epoch.get()
         val file = ModelStore.selected(ctx) ?: error("AI 모델을 먼저 내려받아 선택해 주세요.")
+        val input = ModelInput.format(file.name,task,text,languages)
         val stopped = java.util.concurrent.atomic.AtomicBoolean()
         fun ensureActive() {
             check(!stopped.get() && generation == epoch.get() && !cancelled()) { "AI 요청이 취소되었습니다." }
@@ -90,16 +91,16 @@ internal object OnDeviceAi {
                 val active = load(ctx, file)
                 ensureActive()
                 val config = ConversationConfig(
-                    systemInstruction = Contents.of(task),
+                    systemInstruction = input.system?.let { Contents.of(it) },
                     samplerConfig = SamplerConfig(topK = 1, topP = 0.95, temperature = 0.1, seed = 42),
-                    extraContext = mapOf("enable_thinking" to false),
-                    maxOutputToken = if (file.name.contains("1280")) 384 else 768
+                    extraContext = if(input.system == null) emptyMap() else mapOf("enable_thinking" to false),
+                    maxOutputToken = 768
                 )
                 active.createConversation(config).use { conversation ->
                     val response = StringBuilder()
                     runBlocking {
                         var abort = false
-                        conversation.sendMessageAsync(text).collect { part ->
+                        conversation.sendMessageAsync(input.user).collect { part ->
                             if (!abort && (stopped.get() || generation != epoch.get() || cancelled())) {
                                 abort = true
                                 conversation.cancelProcess()

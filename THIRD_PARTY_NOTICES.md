@@ -21,11 +21,12 @@ Google ML Kit is not an open-source model redistribution license. Applicable SDK
 
 No paid API, cloud account, app store billing or subscription integration is used. Test dependencies are not part of the release runtime. This is an inventory of direct dependencies, not a complete independently audited transitive license/SBOM report.
 
-## Optional on-device models in 0.6.0
+## Optional on-device models in 0.7.0
 
 Model weights are downloaded directly into app storage from Hugging Face after confirmation. No model weights are bundled in this APK. See the model cards and their licenses before reuse. Pinned file revisions, sizes and SHA-256 values are in ModelStore.kt.
 
-- [Qwen3 0.6B INT4](https://huggingface.co/litert-community/Qwen3-0.6B-int4)
-- [Qwen3 1.7B](https://huggingface.co/litert-community/Qwen3-1.7B)
+- [Qwen3 4B, mixed INT4](https://huggingface.co/litert-community/Qwen3-4B)
+- [TranslateGemma 4B, Android INT4 generic text conversion by barakplasma](https://huggingface.co/barakplasma/translategemma-4b-it-android-task-quantized) · [Base model](https://huggingface.co/google/translategemma-4b-it) · [Gemma Terms](https://ai.google.dev/gemma/terms)
+- [Hy-MT3 1.8B, CPU INT8](https://huggingface.co/litert-community/Hy-MT3-1.8B)
 - [Gemma 4 E2B](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm)
 - [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) · [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0)

@@ -287,6 +287,11 @@ class MainActivity : Activity() {
 
     private fun assistantPage(){
         content.item(button("AI 모델 · ${ModelStore.label(this)}"){route("AI 모델")})
+        if (ModelStore.selection(this).translationOnly) {
+            content.item(label(ModelInput.ASSISTANT_NOTICE, 15f, muted))
+            content.item(button("사진 번역"){chooseImage()})
+            return
+        }
         content.addView(View(this),LinearLayout.LayoutParams(-1,0,1f))
         dialogue.forEach{(question,answer)->
             content.item(label(question,16f,tone));content.item(label(answer,16f).apply{setTextIsSelectable(true)})
@@ -461,10 +466,31 @@ class MainActivity : Activity() {
     private fun askAi(text:String, picture:Bitmap?=null, chat:Boolean=false){
         if(busy)return
         if(text.isBlank() && picture==null){toast("먼저 내용을 입력하세요.");return}
-        val choices=if(chat)listOf("대화 이어가기") else if(picture!=null) listOf("이미지 번역","글자 추출","이미지 요약","만화 말풍선 번역") else listOf("자연스럽게","격식 있게","친구에게","직역","요약","사전 풀이")
+        val selected = ModelStore.selection(this)
+        val plain = ModelInput.isTranslateGemma(selected.file?.name)
+        val choices = when {
+            chat -> listOf("대화 이어가기")
+            picture != null && plain -> listOf("이미지 번역","글자 추출")
+            picture != null && selected.translationOnly -> listOf("이미지 번역","글자 추출","만화 말풍선 번역")
+            picture != null -> listOf("이미지 번역","글자 추출","이미지 요약","만화 말풍선 번역")
+            plain -> listOf("문장 번역")
+            selected.translationOnly -> listOf("자연스럽게","격식 있게","친구에게","직역")
+            else -> listOf("자연스럽게","격식 있게","친구에게","직역","요약","사전 풀이")
+        }
         fun request(mode:String){
             val language=languageName(target)
             val extract=mode=="글자 추출"
+            val translate = !extract && mode !in listOf("대화 이어가기","요약","이미지 요약","사전 풀이")
+            if (!extract && selected.revision != ModelStore.revision(this)) {
+                toast("선택한 모델이 바뀌었습니다. 다시 시도하세요.")
+                return
+            }
+            if (!extract && selected.translationOnly && !translate) {
+                AlertDialog.Builder(this).setMessage(ModelInput.ASSISTANT_NOTICE).setNegativeButton("취소",null)
+                    .setPositiveButton("AI 모델"){_,_->route("AI 모델")}.show()
+                return
+            }
+            val languages = if (translate) TranslationPair(source,target) else null
             if(!extract && ModelStore.selected(this)==null){
                 AlertDialog.Builder(this).setTitle("AI 모델 선택")
                     .setMessage("설정에서 AI 모델을 내려받고 선택하세요. 사진의 글자 추출은 모델 없이도 사용할 수 있습니다.")
@@ -507,8 +533,12 @@ class MainActivity : Activity() {
                 if(extract){showAnswer(input);return}
                 if(revision!=engine.signature()){failure("번역 설정이 바뀌었습니다. 다시 시도하세요.");return}
                 status.text="${ModelStore.label(this)} 처리 중…"
+                if (plain && languages != null) {
+                    engine.translate(input,languages.source,languages.target,::showAnswer,::failure)
+                    return
+                }
                 assistant.worker.execute{
-                    val reply=runCatching{assistant.run(prompt,input,historyForRequest,chat)}
+                    val reply=runCatching{assistant.run(prompt,input,historyForRequest,chat,languages=languages)}
                     runOnUiThread{
                         if(isDestroyed||isFinishing)return@runOnUiThread
                         if(revision!=engine.signature()){
@@ -567,7 +597,11 @@ class MainActivity : Activity() {
             }
         })
         if(lastResult.isNotBlank() && lastOriginal==draft.trim() && lastLanguage==target) showResult(lastOriginal,lastResult,lastLanguage)
-        content.item(button(if(tab=="채팅 번역")"AI에게 질문" else "AI 문체 번역 · 요약 · 사전"){askAi(draft,chat=tab=="채팅 번역")})
+        val currentModel = ModelStore.selection(this)
+        if (!currentModel.translationOnly || tab!="채팅 번역" && !ModelInput.isTranslateGemma(currentModel.file?.name)) {
+            val label = if (tab=="채팅 번역") "AI에게 질문" else if(currentModel.translationOnly) "AI 문체 번역" else "AI 문체 번역 · 요약 · 사전"
+            content.item(button(label){askAi(draft,chat=tab=="채팅 번역")})
+        }
         content.item(label("번역 모델 · ${ModelStore.label(this)}",14f,muted).apply{
             gravity=Gravity.CENTER
             setOnClickListener{route("AI 모델")}

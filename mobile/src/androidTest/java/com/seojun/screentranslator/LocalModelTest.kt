@@ -18,6 +18,7 @@ class LocalModelTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val model = ModelStore.selected(instrumentation.targetContext)
         assumeTrue("Install and select an AI model first", model != null)
+        val supportsStyle = !ModelInput.isTranslateGemma(model?.name)
         withIsolatedSettings { ctx, prefs ->
             prefs.edit().putString("modelId",requireNotNull(model).name)
                 .putBoolean("modelConsent",false).putBoolean("mangaMode",true).apply()
@@ -46,7 +47,7 @@ class LocalModelTest {
                 prefs.edit().putInt("aiStyle",2).putInt("aiVoice",1).apply()
                 assertNotEquals(initial,engine.signature())
                 val formal = measure("business") { ok, fail -> engine.translate(message,"en","ko",ok,fail) }
-                assertNotEquals("Changing register must affect the translation",casual,formal)
+                if (supportsStyle) assertNotEquals("Changing register must affect the translation",casual,formal)
                 assertTrue("Lost the file in: $formal","파일" in formal)
                 prefs.edit().putInt("aiStyle",0).putInt("aiVoice",0).apply()
                 val corrected = measure("correction") { ok, fail -> engine.translate("I forgto my umbrela at the ofice.", "en","ko",ok,fail) }
@@ -67,8 +68,10 @@ class LocalModelTest {
                 assertTrue("Lost the negation: $negative", "문" in negative && listOf("말","않","안","마").any { it in negative })
                 assertTrue("Lost a train time: $number", "25" in number && "15" in number)
                 assertTrue("Lost the dessert: $pudding", "푸딩" in pudding)
-                assertTrue("Lost the honorific: $senior", "선배" in senior)
-                assertTrue("Did not apply name preference: $custom", "루나님" in custom)
+                if (supportsStyle) {
+                    assertTrue("Lost the honorific: $senior", "선배" in senior)
+                    assertTrue("Did not apply name preference: $custom", "루나님" in custom)
+                }
                 val bitmap=Bitmap.createBitmap(1200,220,Bitmap.Config.ARGB_8888)
                 try {
                     Canvas(bitmap).apply {
@@ -83,7 +86,7 @@ class LocalModelTest {
                         }, fail)
                     }
                     assertTrue("Lost the station in: $station", "역" in station && "어디" in station)
-                    assertTrue("Lost the umbrella in: $corrected", "우산" in corrected)
+                    if (supportsStyle) assertTrue("Lost the umbrella in: $corrected", "우산" in corrected)
                     assertTrue("Lost the file in: $casual", "파일" in casual)
                 } finally { bitmap.recycle() }
             } finally { engine.close() }

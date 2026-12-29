@@ -220,9 +220,12 @@ internal class SettingsPanels(
     private fun aiSettings() {
         body.add(Space(activity), 16)
         link("AI 모델", "다운로드 및 선택 · ${ModelStore.label(activity)}")
-        val notice = if (ModelStore.selected(activity) == null)
-            "지금은 기본 번역을 사용합니다. AI 모델을 선택하면 아래 설정이 화면·만화·텍스트 번역에 적용됩니다."
-        else "아래 설정은 다음 AI 번역부터 적용됩니다. 모델과 문맥에 따라 결과가 달라질 수 있습니다."
+        val selected = ModelStore.selection(activity)
+        val notice = when {
+            selected.file == null -> "지금은 기본 번역을 사용합니다. 문체를 지원하는 모델을 선택하면 아래 설정이 적용됩니다."
+            ModelInput.isTranslateGemma(selected.file.name) -> ModelInput.STYLE_NOTICE
+            else -> "아래 설정은 다음 AI 번역부터 적용됩니다. 모델과 문맥에 따라 결과가 달라질 수 있습니다."
+        }
         body.add(textLabel(notice,13,muted), bottom = 14)
         toggle("aiSpelling", "오타 자동 수정", "인식된 텍스트에 오타가 발견되면, 번역은 이를 수정하려고 시도합니다.", true)
         toggle("aiGrammar", "문법 및 문장 순서 자동 수정", "인식된 텍스트에 문법 오류나 문장 순서 문제가 발견되면, 번역은 이를 수정하려고 시도합니다.", true)

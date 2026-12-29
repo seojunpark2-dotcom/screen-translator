@@ -33,7 +33,7 @@ class ModelDeletionTest {
         }
     }
 
-    private fun deleteAndWait(ctx: Context, model: ModelSpec) {
+    private fun deleteAndWait(ctx: Context, model: ModelArtifact) {
         val wasSelected = ModelStore.selected(ctx) == model.file(ctx)
         val previous = ModelStore.revision(ctx)
         ModelStore.delete(ctx, model)
@@ -97,7 +97,7 @@ class ModelDeletionTest {
         assertNull(fixture.store.selected(ctx))
         assertTrue(first.file(ctx).delete())
         val restarted = Fixture()
-        restarted.install(ctx, restarted.models[1])
+        restarted.install(ctx, restarted.models.first { it.filename != first.filename })
         assertNull(restarted.store.selected(ctx))
     }
 
@@ -137,8 +137,8 @@ class ModelDeletionTest {
     }
 
     @Test fun deletingActiveModelRemovesCacheAndPartialButNotSettingsOrOtherModels() = isolated { ctx, prefs ->
-        val model = ModelStore.models.first()
-        val other = ModelStore.models.last()
+        val model = ModelStore.models.minBy { it.bytes }
+        val other = ModelStore.models.first { it != model }
         // Sparse test file in the isolated directory. It is never passed to the runtime.
         RandomAccessFile(model.file(ctx), "rw").use { it.setLength(model.bytes) }
         other.partial(ctx).writeText("keep")
@@ -160,8 +160,8 @@ class ModelDeletionTest {
     }
 
     @Test fun orphanFilesCanBeDeletedWithoutChangingSelectedModel() = isolated { ctx, _ ->
-        val model = ModelStore.models.first()
-        val other = ModelStore.models.last()
+        val model = ModelStore.models.minBy { it.bytes }
+        val other = ModelStore.models.first { it != model }
         RandomAccessFile(model.file(ctx), "rw").use { it.setLength(model.bytes) }
         ModelStore.select(ctx, model)
         other.partial(ctx).writeText("incomplete")
@@ -175,5 +175,78 @@ class ModelDeletionTest {
         ModelStore.select(ctx, null)
         assertNull(ModelStore.selected(ctx))
         assertTrue(model.file(ctx).exists())
+    }
+
+    @Test fun priorGemmaSelectionAndRevisionSurviveTheCatalogUpdate() = isolated { ctx, prefs ->
+        val oldName = "gemma-4-E2B-it.litertlm"
+        val original = ModelStore.models.single { it.filename == oldName }
+        assertEquals(2481831936L, original.bytes)
+        // Only the identity and metadata need to match. Use a tiny fixture instead of model weights.
+        val fixture = Fixture()
+        val prior = File(ctx.filesDir, oldName).apply { writeText("abc") }
+        prefs.edit().putString("modelId",oldName).putString("modelRevision","v060").apply()
+        val selection = fixture.store.selection(ctx)
+        assertEquals("Gemma 4 E2B",selection.label)
+        assertEquals(prior,selection.file)
+        assertEquals("v060",selection.revision)
+        assertEquals("abc",prior.readText())
+        assertEquals(oldName,prefs.getString("modelId",null))
+    }
+
+    @Test fun retiredSelectionsMigrateWithoutDeletingFilesOrChangingOtherPreferences() = isolated { ctx, prefs ->
+        val retired = ModelStore.retired
+        assertEquals(setOf("qwen3_0.6b_nothink_q4_block32_ekv1280.litertlm", "Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm"),
+            retired.map { it.filename }.toSet())
+        for (old in retired) {
+            old.file(ctx).writeText("old")
+            old.partial(ctx).writeText("partial")
+            old.importing(ctx).writeText("import")
+            File(old.cache(ctx).apply { mkdirs() }, "cache").writeText("cache")
+            prefs.edit().putString("modelId", old.filename).putString("modelRevision", "before")
+                .putString("aiCustom", "keep").apply()
+            val fallback = ModelStore.selection(ctx)
+            assertNull(fallback.model)
+            assertNull(fallback.file)
+            assertFalse(fallback.translationOnly)
+            assertEquals("ML Kit", fallback.label)
+            assertNotEquals("before", fallback.revision)
+            assertFalse(prefs.contains("modelId"))
+            assertTrue(old.related(ctx).all { it.exists() })
+            assertEquals("keep", prefs.getString("aiCustom", ""))
+            assertEquals(fallback, ModelStore.selection(ctx))
+            deleteAndWait(ctx, old)
+        }
+        prefs.edit().putString("modelId", "other").apply()
+        ModelStore.selection(ctx)
+        assertEquals("other", prefs.getString("modelId", ""))
+    }
+
+    @Test fun catalogRejectsRetiredFilesEvenWithValidBytes() = isolated { ctx, _ ->
+        val fixture = Fixture()
+        val model = fixture.models.first().copy(filename = ModelStore.retired.first().filename)
+        model.partial(ctx).writeText("abc")
+        fixture.store.start(ctx, model)
+        assertNull(fixture.store.status)
+        model.file(ctx).writeText("abc")
+        fixture.store.select(ctx, model)
+        assertNull(fixture.store.selected(ctx))
+        assertEquals("", fixture.store.revision(ctx))
+    }
+
+    @Test fun modelSnapshotKeepsIdentityAndCapabilitiesAcrossSwitches() = isolated { ctx, _ ->
+        val fixture = Fixture()
+        val general = fixture.models.first { !it.translationOnly }
+        val translation = fixture.models.first { it.translationOnly }
+        fixture.install(ctx, general)
+        fixture.install(ctx, translation)
+        val before = fixture.store.selection(ctx)
+        fixture.store.select(ctx, translation)
+        val after = fixture.store.selection(ctx)
+        assertEquals(general.file(ctx), before.file)
+        assertFalse(before.translationOnly)
+        assertTrue(after.translationOnly)
+        assertEquals(translation.file(ctx), after.file)
+        assertEquals(translation.name, after.label)
+        assertNotEquals(before.revision, after.revision)
     }
 }

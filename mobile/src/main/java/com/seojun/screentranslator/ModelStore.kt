@@ -14,23 +14,39 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import javax.net.ssl.HttpsURLConnection
 
-internal data class ModelSpec(
-    val name: String,
-    val description: String,
-    val repository: String,
-    val commit: String,
-    val filename: String,
-    val bytes: Long,
-    val sha256: String
-) {
-    val url get() = "https://huggingface.co/litert-community/$repository/resolve/$commit/$filename"
+internal sealed interface ModelArtifact {
+    val name: String
+    val filename: String
     fun file(context: Context) = File(context.filesDir, filename)
     fun partial(context: Context) = File(context.filesDir, "$filename.part")
     fun importing(context: Context) = File(context.filesDir, "$filename.import")
     fun cache(context: Context) = File(context.cacheDir, "litert/$filename")
     fun related(context: Context) = listOf(file(context), partial(context), importing(context), cache(context))
     fun hasFiles(context: Context) = related(context).any { it.exists() }
+}
+
+// Retired models have no download URL and cannot be passed to start() or select().
+private data class RetiredModel(override val name: String, override val filename: String) : ModelArtifact
+
+internal data class ModelSpec(
+    override val name: String,
+    val description: String,
+    val repository: String,
+    val commit: String,
+    override val filename: String,
+    val bytes: Long,
+    val sha256: String,
+    val translationOnly: Boolean = false,
+    val license: String = "Apache 2.0",
+    val remotePath: String = filename
+) : ModelArtifact {
+    val url get() = "https://huggingface.co/$repository/resolve/$commit/$remotePath"
     fun installed(context: Context) = file(context).let { it.isFile && it.length() == bytes }
+}
+
+internal data class ModelSelection(val model: ModelSpec?, val file: File?, val revision: String) {
+    val translationOnly get() = model?.translationOnly == true
+    val label get() = model?.name ?: "ML Kit"
 }
 
 internal object ModelFiles {
@@ -81,33 +97,49 @@ internal object ModelFiles {
 
 internal object ModelStore : ModelLibrary(
     listOf(
-        ModelSpec("Qwen3 0.6B", "짧은 대화와 빠른 번역", "Qwen3-0.6B-int4",
-            "677c3daa175e7950962460ef052355a7f92e3049", "qwen3_0.6b_nothink_q4_block32_ekv1280.litertlm",
-            347251840L, "2df6821ec12702dafd33915e7a1a1adc7c4b053f3672fd9555dfaf3a114c4139"),
-        ModelSpec("Qwen3 1.7B", "일상 대화 · 설치한 언어팩의 초안 활용", "Qwen3-1.7B",
-            "3e71fdc616e563401dead2e0992fbf39c79390f6", "Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",
-            977184032L, "2a72330b504a6596d53a2c00923c57173b10f1b83e6a541213ffec08d1fc5de8"),
-        ModelSpec("Gemma 4 E2B", "추천 · 한국어와 만화 번역 · 메모리 사용량 높음", "gemma-4-E2B-it-litert-lm",
+        ModelSpec("Gemma 4 E2B", "추천 · 한국어와 만화 번역 · AI 질문과 요약", "litert-community/gemma-4-E2B-it-litert-lm",
             "c6a1202a829ddd234650c1adaebfa7215c935c8b", "gemma-4-E2B-it.litertlm",
-            2481831936L, "3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415")
+            2481831936L, "3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415"),
+        ModelSpec("Qwen3 4B", "문체 번역 · AI 질문과 요약", "litert-community/Qwen3-4B",
+            "69b011704fdc6859cee4413087e4b6487537afbc", "qwen3_4b_mixed_int4.litertlm",
+            2272935936L, "4877b236f09c0b519958612afeb3c6fc6575c7ce56080d0d3a5406150e0ff9ce"),
+        ModelSpec("TranslateGemma 4B", "번역 전용 · 원문 언어 지정 권장 · AI 문체 미지원",
+            "barakplasma/translategemma-4b-it-android-task-quantized",
+            "a45b06a66177e5cbc6d95babe2f89c1df75c0219", "translategemma-4b-it-int4-generic.litertlm",
+            2011201536L, "94d2edceddeefe94aeb81fa3446f0b392c91e62f187392e049d4f74b2bb2315b",
+            translationOnly = true, license = "Google Gemma Terms of Use",
+            remotePath = "artifacts/int4-generic/translategemma-4b-it-int4-generic.litertlm"),
+        ModelSpec("Hy-MT3 1.8B", "번역 전용 · 문체 설정 지원", "litert-community/Hy-MT3-1.8B",
+            "8d7f0b21b453264482d1a44798fc4c44777f04d5", "Hy-MT3-1.8B_int8.litertlm",
+            1827115008L, "3f85ee21ad6b1b86991a5510ec4669098cea54763a9c46b6aad4d8936d265963",
+            translationOnly = true)
     ),
     Executors.newSingleThreadExecutor { Thread(it, "model-transfer") }
 )
 
 /** One app-owned transfer. Activities can safely detach and reattach during a download. */
 internal open class ModelLibrary(val models: List<ModelSpec>, private val executor: Executor) {
+    val retired: List<ModelArtifact> = listOf(
+        RetiredModel("Qwen3 0.6B", "qwen3_0.6b_nothink_q4_block32_ekv1280.litertlm"),
+        RetiredModel("Qwen3 1.7B", "Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm")
+    )
     private fun prefs(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-    private fun current(context: Context): ModelSpec? {
-        val id = prefs(context).getString("modelId", "")
-        return models.firstOrNull { it.filename == id && it.installed(context) }
+
+    /** Migrate only known retired IDs. Files remain available for explicit cleanup. */
+    @Synchronized fun selection(context: Context): ModelSelection {
+        val settings = prefs(context)
+        val id = settings.getString("modelId", null)
+        if (id != null && retired.any { it.filename == id }) select(context, null)
+        val model = models.firstOrNull { it.filename == id && it.installed(context) }
+        return ModelSelection(model, model?.file(context), settings.getString("modelRevision", "").orEmpty())
     }
 
-    fun selected(context: Context) = current(context)?.file(context)
-    fun label(context: Context) = current(context)?.name ?: "ML Kit"
-    fun revision(context: Context) = prefs(context).getString("modelRevision", "").orEmpty()
+    fun selected(context: Context) = selection(context).file
+    fun label(context: Context) = selection(context).label
+    fun revision(context: Context) = selection(context).revision
 
     @Synchronized fun select(context: Context, model: ModelSpec?) {
-        if (model != null && (!model.installed(context) || deleting == model)) return
+        if (model != null && (model !in models || !model.installed(context) || deleting == model)) return
         val settings = prefs(context)
         val edit = settings.edit().putBoolean("modelChoiceMade", true)
         if (settings.getString("modelId", null) == model?.filename) {
@@ -132,18 +164,18 @@ internal open class ModelLibrary(val models: List<ModelSpec>, private val execut
     fun measure(context: Context) {
         val app = context.applicationContext
         executor.execute {
-            cacheSizes = models.associateWith { model ->
+            cacheSizes = (models + retired).associateWith { model ->
                 model.cache(app).walkTopDown().filter { it.isFile }.sumOf { it.length() }
             }
         }
     }
 
-    @Volatile var cacheSizes: Map<ModelSpec, Long> = emptyMap()
+    @Volatile var cacheSizes: Map<ModelArtifact, Long> = emptyMap()
         private set
-    private var deleting: ModelSpec? = null
+    private var deleting: ModelArtifact? = null
 
-    @Synchronized fun delete(context: Context, model: ModelSpec) {
-        if (active != null || deleting != null) return
+    @Synchronized fun delete(context: Context, model: ModelArtifact) {
+        if (active != null || deleting != null || model !in (models + retired)) return
         val app = context.applicationContext
         deleting = model
         if (prefs(app).getString("modelId", null) == model.filename) select(app, null)
@@ -162,13 +194,13 @@ internal open class ModelLibrary(val models: List<ModelSpec>, private val execut
         }
     }
 
-    data class Status(val model: ModelSpec, val stage: String, val bytes: Long, val busy: Boolean)
+    data class Status(val model: ModelArtifact, val stage: String, val bytes: Long, val busy: Boolean)
     @Volatile var status: Status? = null
         private set
     private var active: Transfer? = null
 
     @Synchronized fun start(context: Context, model: ModelSpec, metered: Boolean = false, uri: Uri? = null) {
-        if (active != null || deleting != null || model.installed(context)) return
+        if (model !in models || active != null || deleting != null || model.installed(context)) return
         val transfer = Transfer(context.applicationContext, model, metered, uri)
         active = transfer
         status = Status(model, "준비 중", 0, true)

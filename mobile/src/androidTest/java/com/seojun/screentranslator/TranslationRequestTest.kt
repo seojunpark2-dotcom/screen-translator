@@ -7,6 +7,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TranslationRequestTest {
+    @Test fun translateGemmaAutoSourceLeavesNumbersAndSymbolsAlone() = withIsolatedSettings { ctx, prefs ->
+        val model = ModelStore.models.first { ModelInput.isTranslateGemma(it.filename) }
+        prefs.edit().putString("modelId", model.filename).apply()
+        val engine = TranslationEngine(ctx) { _, _, _ -> "unexpected" }
+        try {
+            val completed = CountDownLatch(1)
+            var output = ""
+            engine.translate("123 !?","auto","ko",{output=it;completed.countDown()},{completed.countDown()})
+            assertTrue(completed.await(5,TimeUnit.SECONDS))
+            assertEquals("123 !?", output)
+        } finally { engine.close() }
+    }
+
     @Test fun overlappingLabelsUseHangulForKoreanOutputOnly() {
         val rect = android.graphics.Rect(0, 0, 440, 66)
         val labels = listOf("Al 2| EAP 999" to rect, "AI 문체 번역" to rect)

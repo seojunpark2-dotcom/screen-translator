@@ -410,6 +410,11 @@ class MangaActivity : Activity() {
     override fun onBackPressed(){if(image!=null)closeBook()else finish()}
 
     private fun contextPage(){
+        if(ModelInput.isTranslateGemma(ModelStore.selected(this)?.name)){
+            AlertDialog.Builder(this).setMessage(ModelInput.STYLE_NOTICE)
+                .setNegativeButton("취소",null).setPositiveButton("AI 모델"){_,_->startActivity(Intent(this,ModelActivity::class.java))}.show()
+            return
+        }
         if(ModelStore.selected(this)==null){
             AlertDialog.Builder(this).setTitle("AI 모델 선택")
                 .setMessage("설정에서 AI 모델을 다운로드하고 선택하면 이 기기에서 말풍선 문맥을 함께 번역할 수 있습니다.")
@@ -437,7 +442,7 @@ class MangaActivity : Activity() {
                         runOnUiThread{
                             if(!isDestroyed && stamp==token)status.text="AI 문맥 번역 · ${i+1} / ${original.size}"
                         }
-                        assistant.run(request.system,request.user)
+                        assistant.run(request.system,request.user,languages=TranslationPair(source,target))
                     }
                     runOnUiThread{
                         if(stamp!=token||isDestroyed)return@runOnUiThread

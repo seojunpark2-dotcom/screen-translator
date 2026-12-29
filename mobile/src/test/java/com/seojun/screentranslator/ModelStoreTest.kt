@@ -12,17 +12,30 @@ class ModelStoreTest {
 
     @Test fun modelSourcesArePinnedAndDistinct() {
         val models = ModelStore.models
-        assertTrue(models.size >= 2)
+        assertEquals(listOf("Gemma 4 E2B", "Qwen3 4B", "TranslateGemma 4B", "Hy-MT3 1.8B"), models.map { it.name })
+        assertEquals(setOf("TranslateGemma 4B", "Hy-MT3 1.8B"), models.filter { it.translationOnly }.map { it.name }.toSet())
+        assertTrue(ModelStore.retired.none { legacy -> models.any { it.filename == legacy.filename } })
         assertEquals(models.size, models.distinctBy { it.filename }.size)
         for (model in models) {
-            assertTrue(model.url.matches(Regex("https://huggingface.co/litert-community/[^/]+/resolve/[0-9a-f]{40}/[^/]+[.]litertlm")))
+            assertTrue(model.url.matches(Regex("https://huggingface[.]co/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/resolve/[0-9a-f]{40}/([A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+[.]litertlm")))
+            assertEquals(model.filename, model.remotePath.substringAfterLast('/'))
+            assertFalse(model.filename.contains('/'))
             assertTrue(model.sha256.matches(Regex("[0-9a-f]{64}")))
             assertTrue(model.bytes > 0)
         }
+        val translateGemma = models.single { it.name == "TranslateGemma 4B" }
+        assertTrue(translateGemma.url.startsWith("https://huggingface.co/barakplasma/"))
+        assertTrue(translateGemma.url.endsWith("/artifacts/int4-generic/" + translateGemma.filename))
         assertTrue(ModelFiles.trusted(URL("https://us.aws.cdn.hf.co/x")))
         assertFalse(ModelFiles.trusted(URL("https://fakehf.co/x")))
         assertFalse(ModelFiles.trusted(URL("https://hf.co.hacker.invalid/x")))
         assertFalse(ModelFiles.trusted(URL("http://huggingface.co/x")))
+    }
+
+    @Test fun resumeSupportsFilesLargerThanTwoGiB() {
+        val size = ModelStore.models.single { it.name == "Qwen3 4B" }.bytes
+        assertTrue(size > Int.MAX_VALUE)
+        assertTrue(ModelFiles.validRange("bytes 2200000000-2272935935/2272935936", 2200000000L, size))
     }
 
     @Test fun resumeRequiresMatchingRangeAndTotal() {

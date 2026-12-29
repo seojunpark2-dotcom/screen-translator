@@ -124,12 +124,17 @@ internal class ScreenQuestion(private val context: Context) : AutoCloseable {
         val content = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(ui).apply { addView(content) }
         layout.addView(scroll, Params(-1,-2,1f))
-        val disclosure = if (ModelStore.selected(context) == null)
-            "화면에 질문하려면 앱 설정에서 AI 모델을 내려받고 선택하세요."
-        else "화면에서 읽은 글과 질문을 이 기기의 ${ModelStore.label(context)} 모델로 처리합니다. 긴 글은 나누어 처리합니다."
+        val currentModel = ModelStore.selection(context)
+        val disclosure = when {
+            currentModel.translationOnly -> ModelInput.ASSISTANT_NOTICE
+            currentModel.file == null -> "화면에 질문하려면 앱 설정에서 Gemma 4 E2B 또는 Qwen3 4B를 내려받고 선택하세요."
+            else -> "화면에서 읽은 글과 질문을 이 기기의 ${currentModel.label} 모델로 처리합니다. 긴 글은 나누어 처리합니다."
+        }
         content.addView(label(disclosure,13))
         val preview = field("인식한 글",6).apply { setText(text) }
-        val question = field("이 화면에 대해 무엇이 궁금하세요?",4)
+        val question = field("이 화면에 대해 무엇이 궁금하세요?",4).apply {
+            isEnabled = !currentModel.translationOnly
+        }
         listOf(preview,question).forEach { content.addView(it,Params(-1,-2).apply { topMargin = dp(12) }) }
         val result = label("",15).apply {
             setTextIsSelectable(true)
@@ -139,6 +144,7 @@ internal class ScreenQuestion(private val context: Context) : AutoCloseable {
         val controls = LinearLayout(ui).apply { gravity = Gravity.CENTER_VERTICAL }
         val edit = button("수정").apply { visibility = View.GONE }
         val send = button("질문 확인").apply {
+            isEnabled = !currentModel.translationOnly
             setTextColor(0xff28231f.toInt())
             background = background(accent,14)
         }
@@ -182,7 +188,12 @@ internal class ScreenQuestion(private val context: Context) : AutoCloseable {
         edit.setOnClickListener { confirmation.edit(); reset(); result.text = "" }
         send.setOnClickListener {
             if (dialog !== panel || !panel.isShowing || !send.isEnabled) return@setOnClickListener
-            if (ModelStore.selected(context)==null) {
+            val selection = ModelStore.selection(context)
+            if (selection.translationOnly) {
+                answer(ModelInput.ASSISTANT_NOTICE)
+                return@setOnClickListener
+            }
+            if (selection.file==null) {
                 answer("설정에서 AI 모델을 선택한 뒤 다시 시도하세요.")
                 return@setOnClickListener
             }

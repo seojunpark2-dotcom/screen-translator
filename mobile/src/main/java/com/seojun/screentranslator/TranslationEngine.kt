@@ -144,11 +144,14 @@ class TranslationEngine internal constructor(
     }
 
     private val app = context.applicationContext
+    // Clear obsolete selections before reading the first request snapshot, including service-only starts.
+    init { ModelStore.selection(app) }
     private val generation = java.util.concurrent.atomic.AtomicInteger()
     private var workerToken = 0
     private var workerSettings = ""
     private var options = AiOptions()
     private var aiEnabled = false
+    private var needsSource = false
     private var terms = Glossary(emptyMap())
     private var draftLanguages: Set<String>? = null
     private var useDraft = false
@@ -165,6 +168,7 @@ class TranslationEngine internal constructor(
         val options = AiOptions.from(p)
         val glossary = p["glossary"] as? String ?: "{}"
         val useModel = !((p["modelId"] as? String).isNullOrBlank())
+        val needsSource = ModelInput.isTranslateGemma(p["modelId"] as? String)
         val key = listOf(p["modelRevision"], p["modelId"], p["modelConsent"], p["languagePackRevision"], options, glossary, p["source"],
             p["target"], p["script"], p["smartLanguage"], p["enhance"]).joinToString("\u0000")
     }
@@ -180,11 +184,11 @@ class TranslationEngine internal constructor(
     private fun translateNow(text: String, source: String, target: String): String {
         checkCurrent()
         if (text.isBlank()) return ""
-        val actual by lazy { if (source == "auto" && !aiEnabled) detect(text) else source }
+        val actual by lazy { if (source == "auto" && (!aiEnabled || needsSource)) detect(text) else source }
         val client by lazy { translator(actual, target).also { prepare(it) } }
         return terms.translate(text) { fragment ->
             checkCurrent()
-            if (actual == target || fragment.none { it.isLetter() }) fragment
+            if (fragment.none { it.isLetter() } || actual == target) fragment
             else cache.get(fragment, actual, target) ?: run {
                 val value = if (aiEnabled) {
                     val task = options.task(actual,target)
@@ -198,7 +202,7 @@ class TranslationEngine internal constructor(
                             awaitTask(translator(from,to).translate(input), 15)
                         }
                         if (input.isBlank()) "" else localGenerator?.invoke(task,body,cancelled)
-                            ?: OnDeviceAi.generate(app,task,body,cancelled)
+                            ?: OnDeviceAi.generate(app,task,body,cancelled,TranslationPair(actual,target))
                     }.trim()
                 } else awaitTask(client.translate(fragment), 90)
                 checkCurrent()
@@ -222,6 +226,7 @@ class TranslationEngine internal constructor(
                     options = request.options
                     terms = Glossary(decodeTerms(request.glossary))
                     aiEnabled = request.useModel
+                    needsSource = request.needsSource
                     draftLanguages = null
                     useDraft = aiEnabled && localGenerator == null &&
                         ModelStore.selected(app)?.name?.startsWith("qwen",ignoreCase = true) == true
