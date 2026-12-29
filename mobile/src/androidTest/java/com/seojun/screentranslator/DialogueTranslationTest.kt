@@ -13,7 +13,7 @@ class DialogueTranslationTest {
         val merged = mergeCaptionRows(listOf(first, second), true).single()
         assertTrue(mergeCaptionRows(listOf(first, second), false).single().first.startsWith("/"))
         assertEquals(Rect(33, 1309, 166, 1396), merged.second)
-        assertEquals("IT COMES WITH EARS?", AiOptions(manga=true).caption(merged.first, "en"))
+        assertEquals("It comes with ears?", AiOptions(manga=true).caption(merged.first, "en"))
         assertEquals(Rect(33, 1309, 166, 1363), first.second)
         val below = second.first to Rect(72, 1367, 140, 1419)
         val beside = second.first to Rect(180, 1344, 248, 1396)
@@ -47,6 +47,10 @@ class DialogueTranslationTest {
                 assertTrue(listOf("우울","기분","울적","가라앉","침울","다운").any { it in mood })
                 translate("THE LAST PUDDING","A RAINY AFTERNOON","LAST ONE IN STOCK!","MINE,\nAFTER\nDINNER.")
                 translate("You believed me?", "I was just pulling your leg.")
+                val observed = translate("LAST ONE IN STOCK!", "MINE, AFTER DINNER.", "I'M HOME...", "YOU LOOK\nNERVOUS.")
+                assertTrue(observed, "긴장" in observed && "보" in observed && "풀" !in observed && '?' !in observed)
+                val tired = translate("Long day?", "You seem tired.")
+                assertTrue(tired, "피곤" in tired && "보" in tired && '?' !in tired)
             }
         }
     }

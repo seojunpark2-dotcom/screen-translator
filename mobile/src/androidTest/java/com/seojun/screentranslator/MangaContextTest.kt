@@ -5,6 +5,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MangaContextTest {
+    @Test fun ellipticalReplyKeepsItsObjectAndSkipsTheNextSpeakersEntrance() {
+        val options = AiOptions(manga=true)
+        val lines = listOf("THE LAST PUDDING","A RAINY AFTERNOON","LAST ONE IN STOCK!",
+            "MINE, AFTER DINNER.","I'M HOME...","YOU LOOK NERVOUS.")
+        val task = options.task("en","ko")
+        fun request(index:Int) = MangaContext.dialogueRequest(
+            MangaContext.Request("Neighboring lines",lines[index]),task,lines,index,options,"en","ko")
+        val reply = request(3)
+        assertEquals("It's mine, AFTER DINNER.",reply.user)
+        assertTrue(reply.system.contains("THE LAST PUDDING"))
+        assertFalse(reply.system.contains("I'M HOME"))
+        assertEquals("Neighboring lines",request(4).system)
+        assertEquals(OBSERVATION_TASK,request(5).system)
+        assertEquals("You look nervous.",request(5).user)
+    }
+
     private val bubbles = listOf(
         TranslationBlock("Look!", "기존1", Rect(260, 10, 340, 60)),
         TranslationBlock("What?", "기존2", Rect(40, 20, 190, 70)),

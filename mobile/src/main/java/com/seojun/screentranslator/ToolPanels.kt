@@ -6,7 +6,6 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
@@ -20,6 +19,13 @@ import kotlin.math.roundToInt
 
 /** Settings opened from the translation tool cards. The host owns the toolbar and back stack. */
 internal class ToolPanels(val activity: Activity, val dark: Boolean, val action: (String) -> Unit) {
+    companion object {
+        const val STYLE_MENU = "번역문 표시 스타일"
+        val stylePages = StyleScope.values().associateBy {
+            if (it == StyleScope.COMMON) it.title else it.title + " 스타일"
+        }
+    }
+
     private val prefs = activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private val palette = Dashboard(activity, dark, action)
     private val card = palette.card
@@ -69,7 +75,8 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
         return labels
     }
 
-    private fun toggle(key: String, default: Boolean, title: String, description: String): View {
+    private fun toggle(key: String, default: Boolean, title: String, description: String,
+                       onChanged: (() -> Unit)? = null): View {
         val thumb = View(activity)
         val track = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(dp(52), dp(32))
@@ -104,13 +111,13 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
             enabled = !enabled
             prefs.edit().putBoolean(key, enabled).apply()
             render()
-            updateSample()
+            if (onChanged == null) updateSample() else onChanged()
         }
         return line
     }
 
     private fun slider(key: String, initial: Int, range: IntProgression, unit: String, title: String,
-                       description: String, reset: Int = initial) {
+                       description: String, reset: Int = initial): View {
         val labels = row(title, description)
         val base = textView("기본값: $reset$unit", 13, ink).apply { alpha = 0.85f }
         labels.addView(base, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(9) })
@@ -140,15 +147,17 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
         base.setOnClickListener { bar.progress = (reset - range.first) / range.step }
         controls.addView(bar, LinearLayout.LayoutParams(0, -1, 1f))
         controls.addView(result)
+        return labels.parent as View
     }
 
-    private fun colorPicker(key: String, default: Int, title: String, explanation: String) {
+    private fun colorPicker(key: String, default: Int, title: String, explanation: String): View {
         val dot = View(activity).apply { layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)) }
         fun refresh() {
             dot.background = shape(prefs.getInt(key, default), 16).apply { setStroke(dp(1), muted) }
         }
         refresh()
         val line = row(title, explanation, dot).parent as View
+        line.isFocusable = true
         line.setOnClickListener {
             val palette = linkedMapOf("흰색" to Color.WHITE, "검은색" to Color.BLACK,
                 "짙은 회색" to 0xff222222.toInt(), "노란색" to 0xffffe265.toInt(),
@@ -162,9 +171,10 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
                     d.dismiss()
                 }.setNegativeButton("취소", null).show()
         }
+        return line
     }
 
-    private fun preview() {
+    private fun preview(scope: StyleScope) {
         var previewDark = dark
         val original = textView("Where to?", 15).apply {
             gravity = Gravity.CENTER
@@ -196,12 +206,15 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
             val paint = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 density = activity.resources.displayMetrics.density
             }
-            FullOverlayStyle(activity).applyTo(paint, fill, false, shade)
+            val style = FullOverlayStyle(activity, scope)
+            style.applyTo(paint, fill, shade)
             original.setTextColor(if (previewDark) Color.WHITE else Color.BLACK)
-            val padding = dp(prefs.getInt("fullPadding", 2).coerceIn(0, 8))
+            val padding = style.padding.roundToInt()
             original.setPadding(padding, padding, padding, padding)
             sample.setPadding(padding, padding, padding, padding)
-            original.foreground = ColorDrawable(fill.color)
+            original.measure(0, 0)
+            sample.minimumWidth = original.measuredWidth
+            sample.minimumHeight = original.measuredHeight
             sample.setBackgroundColor(fill.color)
             sample.setTextColor(paint.color)
             sample.setTextSize(TypedValue.COMPLEX_UNIT_PX, paint.textSize)
@@ -213,42 +226,98 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
         light.setOnClickListener { previewDark = !previewDark; updateSample() }
     }
 
-    private fun typography(area: Boolean) {
-        val prefix = if (area) "area" else "full"
-        heading("텍스트")
-        colorPicker(prefix + "TextColor", if (area) Color.BLACK else Color.WHITE,
-            "텍스트 색상", if (area) "디스플레이 텍스트 색상 설정" else "순백색 배경과 스마트 배경을 끄면 적용됩니다.")
-        slider(prefix + "TextSize", if (area) 13 else 14, 8..21, "",
-            "텍스트 크기", "번역된 텍스트의 디스플레이 크기 설정")
-        toggle(prefix + "Bold", false, "굵은 텍스트 표시", "번역된 텍스트를 굵게 표시")
-        heading("배경")
-        colorPicker(prefix + "Background", if (area) Color.WHITE else 0xff222222.toInt(),
-            "배경 색상", if (area) "번역된 텍스트의 배경 색상 설정" else "원문 가리기를 켜고 순백색 배경과 스마트 배경을 끄면 적용됩니다.")
+    private fun link(title: String, detail: String, page: String) {
+        val arrow = textView("›", 26, accent)
+        val item = row(title, detail, arrow).parent as View
+        item.isFocusable = true
+        item.setOnClickListener { action(page) }
     }
 
-    private fun fullscreen() {
-        preview()
-        toggle("fullContinuous", true, "연속 번역",
-            "스크롤하거나 페이지를 넘기면 자동으로 다시 번역합니다. 플로팅 버튼을 한 번 누르면 일시정지하고, 알림에서 ‘종료’를 누르면 화면 공유가 끝납니다. 끄면 현재 화면만 한 번 번역합니다.")
+    private fun styleLink(scope: StyleScope) {
+        val source = if (prefs.getBoolean(scope.commonKey, true)) "공통 스타일" else "개별 스타일"
+        link(STYLE_MENU, "${scope.title}에 ${source}을 사용합니다. 글자와 배경을 조절하세요.", STYLE_MENU)
+    }
+
+    private fun styles() {
+        preview(StyleScope.COMMON)
+        link(StyleScope.COMMON.title, "글자 크기와 색상, 원문 가리기, 배경을 한 번에 설정합니다.", StyleScope.COMMON.title)
+        heading("번역 방식별 설정")
+        for ((page, scope) in stylePages) {
+            if (scope == StyleScope.COMMON) continue
+            val shared = prefs.getBoolean(scope.commonKey, true)
+            link(scope.title, if (shared) "공통 스타일 사용" else "개별 스타일 사용", page)
+        }
+    }
+
+    private fun editor(scope: StyleScope) {
+        val shared = scope != StyleScope.COMMON && prefs.getBoolean(scope.commonKey, true)
+        if (scope != StyleScope.COMMON && !shared) StylePrefs.initialize(prefs, scope)
+        preview(scope)
+        if (scope != StyleScope.COMMON) {
+            toggle(scope.commonKey, true, "공통 스타일 사용",
+                "끄면 ${scope.title}의 글자와 배경을 따로 설정할 수 있습니다. 다시 켜도 개별 설정은 남습니다.") {
+                action("새로고침")
+            }
+            if (shared) {
+                link("공통 스타일 편집", "공통 스타일을 사용하는 모든 번역에 적용됩니다.", StyleScope.COMMON.title)
+                return
+            }
+        }
+
+        val prefix = scope.prefix
         heading("번역문 표시")
-        val cover = toggle("fullCover", !prefs.getBoolean("fullTransparent", false), "원문 가리기",
+        val cover = toggle(prefix + "Cover", !prefs.getBoolean("fullTransparent", false), "원문 가리기",
             "번역문 뒤에 배경을 깔아 원문을 가립니다. 끄면 배경이 투명해집니다.")
-        val white = toggle("fullWhite", true, "순백색 배경",
-            "흰 바탕에 검은 글씨로 원문을 가립니다. 연속 번역 중엔 번역문 밖을 밀어 스크롤하고, 번역문을 눌러 원문을 잠깐 보세요. 끄면 자동 또는 직접 고른 색상을 쓰고 어디서나 스크롤할 수 있습니다.")
+        val white = toggle(prefix + "White", true, "순백색 배경",
+            "흰 바탕에 검은 글씨로 표시합니다. 배경색과 불투명도를 바꾸려면 끄세요.")
+        toggle(prefix + "Sharp", true, "글자 선명하게",
+            "작은 글자도 또렷하게 표시합니다. 배경과 대비가 낮으면 글자색을 보정합니다.")
+        val padding = slider(prefix + "Padding", 2, 0..8, " dp", "배경 여백",
+            "원문 가장자리가 보이면 여백을 늘리세요.")
+        val smart = toggle(prefix + "Smart", true, "스마트 배경",
+            "화면에 맞춰 색상을 고릅니다. 직접 색상을 고르려면 끄세요.")
+        heading("텍스트")
+        val foreground = colorPicker(prefix + "TextColor", Color.WHITE, "텍스트 색상",
+            "순백색 배경과 스마트 배경을 끄면 적용됩니다.")
+        slider(prefix + "TextSize", 14, 8..36, "", "텍스트 크기", "공간이 좁으면 글자 크기가 자동으로 줄어듭니다.")
+        toggle(prefix + "Bold", false, "굵은 텍스트 표시", "번역된 글자를 굵게 표시합니다.")
+        heading("배경")
+        val background = colorPicker(prefix + "Background", 0xff222222.toInt(), "배경 색상",
+            "원문 가리기를 켜고 순백색 배경과 스마트 배경을 끄면 적용됩니다.")
+        val opacity = slider(prefix + "Opacity", 100, 0..100, "%", "배경 불투명도",
+            "낮출수록 원문이 비쳐 보입니다. 순백색 배경은 항상 불투명합니다.")
+
+        // Disable the sliders themselves as well as the enclosing cards.
+        fun enable(view: View, enabled: Boolean) {
+            view.isEnabled = enabled
+            if (view is android.view.ViewGroup) {
+                for (i in 0 until view.childCount) enable(view.getChildAt(i), enabled)
+            }
+        }
+        fun View.available(enabled: Boolean) {
+            enable(this, enabled)
+            alpha = if (enabled) 1f else 0.5f
+        }
         val refreshPreview = updateSample
         updateSample = {
-            white.isEnabled = cover.isSelected
-            white.alpha = if (white.isEnabled) 1f else 0.5f
+            val pure = cover.isSelected && white.isSelected
+            val manual = !pure && !smart.isSelected
+            white.available(cover.isSelected)
+            padding.available(cover.isSelected)
+            smart.available(!pure)
+            foreground.available(manual)
+            background.available(cover.isSelected && manual)
+            opacity.available(cover.isSelected && !pure)
             refreshPreview()
         }
         updateSample()
-        toggle("fullSharp", true, "글자 선명하게",
-            "글자와 배경의 대비를 높여 작은 글자도 또렷하게 표시합니다.")
-        slider("fullPadding", 2, 0..8, " dp", "배경 여백",
-            "원문 가장자리가 보이면 여백을 늘리세요.")
-        toggle("fullSmart", true, "스마트 배경",
-            "순백색 배경을 끄면 화면에 맞춰 색상을 고릅니다. 색상을 직접 고르려면 이 설정도 끄세요.")
-        typography(false)
+    }
+
+    private fun fullscreen() {
+        toggle("fullContinuous", true, "연속 번역",
+            "스크롤하거나 페이지를 넘기면 자동으로 다시 번역합니다. 플로팅 버튼을 누르면 잠시 멈춥니다. 알림에서 ‘종료’를 누르면 화면 공유가 끝납니다.")
+        styleLink(StyleScope.SCREEN)
+        append(textView("연속 번역 중 순백색 배경을 쓰면 번역문 밖을 밀어 스크롤하세요. 번역문을 누르면 원문이 잠깐 보입니다.", 13, muted))
         heading("한 번만 번역할 때의 조작")
         toggle("fullSwipe", false, "위로 밀어 닫기", "번역 화면을 위로 밀면 결과가 닫힙니다.")
         toggle("fullHideSettings", false, "설정 버튼 숨기기",
@@ -259,6 +328,7 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
     }
 
     private fun automaticGlobal() {
+        styleLink(StyleScope.SCREEN)
         heading("일반")
         slider("globalMinutes", 30, 15..120 step 5, "분", "자동 중지 지속 시간",
             "자동 글로벌 번역이 자동으로 중지되기 전까지의 실행 시간을 설정하세요. 이는 배터리 절약과 의도치 않은 사용을 방지하는 데 도움이 됩니다.", 30)
@@ -271,6 +341,7 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
     }
 
     private fun automaticArea() {
+        styleLink(StyleScope.AREA)
         heading("일반")
         toggle("areaHideRect", false, "선택 사각형 숨기기", "화면에 점선 상자가 더 이상 표시되지 않습니다.")
         val labels = row("자동 번역 텍스트 숨김 시간", "번역 텍스트는 텍스트에 변경이 없으면 설정한 시간 후 자동으로 숨겨집니다")
@@ -290,13 +361,14 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
             "자동 지역 번역이 자동 중지되기 전에 실행되는 시간을 설정하십시오. 이는 배터리 절약 및 의도치 않은 사용을 방지하는 데 도움이 됩니다.")
         heading("자막 기록")
         toggle("areaHistory", true, "자막 기록 저장", "번역 기록이 켜져 있으면 인식한 원문과 번역문을 저장합니다.")
-        typography(true)
     }
 
     fun show(page: String, content: LinearLayout) {
         container = content
         updateSample = {}
         when (page) {
+            STYLE_MENU -> styles()
+            in stylePages -> editor(stylePages.getValue(page))
             "전체 번역" -> fullscreen()
             "자동 글로벌 번역" -> automaticGlobal()
             "자동 지역 번역" -> automaticArea()

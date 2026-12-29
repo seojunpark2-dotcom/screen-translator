@@ -58,7 +58,7 @@ internal class WhiteLabel(
         contentDescription = text
         setBackgroundColor(Color.WHITE)
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
-        style.applyTo(paint, Paint(), false, Color.WHITE)
+        style.applyTo(paint, Paint(), Color.WHITE)
         val metrics = resources.displayMetrics
         val inset = ceil(metrics.density).toInt()
         val preferred = paint.textSize

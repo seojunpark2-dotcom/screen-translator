@@ -26,6 +26,19 @@ internal object MangaContext {
     data class Request(val system: String, val user: String)
     data class Page(val blocks: List<TranslationBlock>, val error: String? = null, val kept: Int = 0)
 
+    fun dialogueRequest(request: Request, task: String, lines: List<String>, index: Int,
+                        options: AiOptions, source: String, target: String): Request {
+        val line = options.caption(request.user, source)
+        val observation = options.observationLine(line,source,target)
+        if (observation != null) return Request(OBSERVATION_TASK, observation)
+        // The object of a possessive reply comes from earlier speech. A new speaker's
+        // entrance in the next balloon can otherwise become an invented destination.
+        if (line != request.user && index > 0 && refersToEarlierObject(request.user)) {
+            return Request(withScene(task, dialogueContext(lines,index)), line)
+        }
+        return request.copy(user=line)
+    }
+
     private fun request(task: String, page: List<TranslationBlock>, i: Int): Request {
         fun quote(text: String, tail: Boolean): String {
             val count = text.codePointCount(0, text.length)
@@ -257,7 +270,7 @@ class MangaActivity : Activity() {
             val width = (resources.displayMetrics.widthPixels - 32).coerceAtLeast(1)
             val height = (width.toLong() * bitmap.height / bitmap.width).coerceAtLeast(300).coerceAtMost(64000).toInt()
             if (blocks.isEmpty()) body.addView(ImageView(this).apply { setImageBitmap(bitmap); scaleType = ImageView.ScaleType.FIT_CENTER }, LinearLayout.LayoutParams(-1, height))
-            else body.addView(ImageTranslationView(this, bitmap, blocks), LinearLayout.LayoutParams(-1, height))
+            else body.addView(ImageTranslationView(this, bitmap, blocks, StyleScope.MANGA), LinearLayout.LayoutParams(-1, height))
         }
         setContentView(root); root.requestApplyInsets()
     }
@@ -436,13 +449,15 @@ class MangaActivity : Activity() {
                 val stamp=++token
                 val task=options.task(source,target)
                 assistant.worker.execute {
+                    val lines=original.map { it.original }
                     val revised=MangaContext.translate(original,task){i,request->
                         check(!Thread.currentThread().isInterrupted && stamp==token) { "번역을 중지했습니다." }
                         check(revision==engine.signature()) { "번역 설정이 바뀌었습니다." }
                         runOnUiThread{
                             if(!isDestroyed && stamp==token)status.text="AI 문맥 번역 · ${i+1} / ${original.size}"
                         }
-                        assistant.run(request.system,request.user,languages=TranslationPair(source,target))
+                        val dialogue=MangaContext.dialogueRequest(request,task,lines,i,options,source,target)
+                        assistant.run(dialogue.system,dialogue.user,languages=TranslationPair(source,target))
                     }
                     runOnUiThread{
                         if(stamp!=token||isDestroyed)return@runOnUiThread

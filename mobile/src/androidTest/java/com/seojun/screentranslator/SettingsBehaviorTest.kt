@@ -28,7 +28,7 @@ internal fun withIsolatedSettings(test: (Context, SharedPreferences) -> Unit) {
 class SettingsBehaviorTest {
     private val runner = InstrumentationRegistry.getInstrumentation()
 
-    @Test fun transparentSmartOverlayCoversOnlyTheRecognizedSource() = withIsolatedSettings { ctx, prefs ->
+    @Test fun transparentCommonStyleLeavesSourceVisibleInAreaMode() = withIsolatedSettings { ctx, prefs ->
         runner.runOnMainSync {
             prefs.edit().putBoolean("fullTransparent",true).putBoolean("fullSmart",true).apply()
             val overlay = ResultOverlayView(ctx).apply {
@@ -42,13 +42,13 @@ class SettingsBehaviorTest {
             try {
                 result.eraseColor(Color.RED)
                 overlay.draw(android.graphics.Canvas(result))
-                assertEquals(Color.BLACK, result.getPixel(105, 140))
+                assertEquals(Color.RED, result.getPixel(105, 140))
                 assertEquals(Color.RED, result.getPixel(40, 140))
             } finally { result.recycle() }
         }
     }
 
-    @Test fun simpleColorsApplyOnlyToTheSimplePhraseCard() = withIsolatedSettings { ctx, prefs ->
+    @Test fun bothDragCardsUseCommonStyleUntilOverridden() = withIsolatedSettings { ctx, prefs ->
         runner.runOnMainSync {
             prefs.edit().putInt("simpleForeground", Color.CYAN).putInt("simpleBackground", Color.BLUE).apply()
             fun inspect(mode: Int, expectedBackground: Int) {
@@ -59,7 +59,7 @@ class SettingsBehaviorTest {
                 val labels = ArrayList<View>()
                 card.findViewsWithText(labels,"안녕",View.FIND_VIEWS_WITH_TEXT)
                 val label = labels.single() as TextView
-                if(mode == 0) assertEquals(Color.CYAN,label.currentTextColor)
+                assertEquals(if(expectedBackground == Color.BLUE) Color.CYAN else Color.BLACK,label.currentTextColor)
                 val panel = label.parent as View
                 assertEquals(expectedBackground,(panel.background as GradientDrawable).color?.defaultColor)
                 val actions = ArrayList<View>()
@@ -67,8 +67,14 @@ class SettingsBehaviorTest {
                 assertTrue(actions.single().performClick())
                 assertEquals(listOf("안녕"),copied)
             }
-            inspect(0,Color.BLUE)
+            inspect(0,Color.WHITE)
             inspect(1,Color.WHITE)
+            StylePrefs.initialize(prefs,StyleScope.DRAG)
+            prefs.edit().putBoolean(StyleScope.DRAG.commonKey,false).apply()
+            inspect(0,Color.BLUE)
+            inspect(1,Color.BLUE)
+            prefs.edit().putBoolean(StyleScope.DRAG.commonKey,true).apply()
+            inspect(0,Color.WHITE)
         }
     }
 

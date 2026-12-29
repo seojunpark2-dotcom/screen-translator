@@ -227,9 +227,12 @@ class TranslationEngine internal constructor(
             val fragment = if (caption && contextual && raw == text) options.caption(raw, source) else raw
             cache.get(fragment, actual, target, context) ?: run {
                 val value = if (aiEnabled) {
-                    val task = withScene(options.task(actual,target), context)
+                    val observation = if (contextual && raw == text)
+                        options.observationLine(fragment,actual,target) else null
+                    val task = if (observation != null) OBSERVATION_TASK
+                        else withScene(options.task(actual,target,hasScene=context.isNotBlank()), context)
                     val current = workerToken
-                    AiText.parts(fragment, 280).joinToString(" ") { part ->
+                    AiText.parts(observation ?: fragment, 280).joinToString(" ") { part ->
                         checkCurrent()
                         val cancelled = { closed || generation.get() != current }
                         val input = part.trim()
@@ -351,16 +354,17 @@ class TranslationEngine internal constructor(
         }
     }
 
-    fun scan(bitmap:Bitmap,script:String,words:Boolean,done:(List<TranslationBlock>)->Unit,failed:(String)->Unit) =
-        submit(done,failed){readBlocks(bitmap,script,"auto","",true,words)}
+    fun scan(bitmap:Bitmap,script:String,words:Boolean,done:(List<TranslationBlock>)->Unit,failed:(String)->Unit,
+             trustedOnly: Boolean = false) =
+        submit(done,failed){readBlocks(bitmap,script,"auto","",true,words,trustedOnly=trustedOnly)}
 
     private fun readBlocks(
         bitmap: Bitmap, script: String, source: String, target: String, raw: Boolean, words: Boolean,
         content: PixelRegion? = null, onLayout: ((List<Rect>) -> Unit)? = null,
-        progress: ((List<TranslationBlock>) -> Unit)? = null
+        trustedOnly: Boolean = !raw, progress: ((List<TranslationBlock>) -> Unit)? = null
     ): List<TranslationBlock> {
         val scripts = if (script == "multi") listOf("latin", "ko", "ja", "zh", "hi") else listOf(script)
-        val blocks = mutableListOf<Pair<String, Rect>>()
+        val observations = mutableListOf<OcrObservation>()
         for (strip in PageGeometry.strips(bitmap.height)) {
             checkCurrent()
             val tile = Bitmap.createBitmap(bitmap, 0, strip.first, bitmap.width, strip.last - strip.first + 1)
@@ -374,16 +378,20 @@ class TranslationEngine internal constructor(
             for (group in pairs) {
                 checkCurrent()
                 val tasks = group.map { track(recognizer(it).process(image)) }
-                for (job in tasks) {
+                for ((index, job) in tasks.withIndex()) {
                     val recognized = Tasks.await(job, 60, TimeUnit.SECONDS)
                     for (block in recognized.textBlocks) {
-                        fun add(text:String, box:Rect?) {
+                        fun add(text:String, box:Rect?, confidence: Float = 0f) {
                             if(box==null || text.isBlank())return
-                            blocks.add(text to Rect(box.left/scale,box.top/scale+strip.first,
-                                (box.right+scale-1)/scale,(box.bottom+scale-1)/scale+strip.first))
+                            val region = Rect(box.left/scale,box.top/scale+strip.first,
+                                (box.right+scale-1)/scale,(box.bottom+scale-1)/scale+strip.first)
+                            observations.add(OcrObservation(text, region, group[index], confidence))
                         }
-                        if(!words) add(block.text,block.boundingBox)
-                        else for(line in block.lines)for(element in line.elements)add(element.text,element.boundingBox)
+                        if (!words) {
+                            val confidence = if (trustedOnly) block.lines.maxOfOrNull { it.confidence } ?: 0f else 0f
+                            add(block.text, block.boundingBox, confidence)
+                        } else for (line in block.lines) for (element in line.elements)
+                            add(element.text, element.boundingBox, element.confidence)
                     }
                 }
             }
@@ -391,8 +399,14 @@ class TranslationEngine internal constructor(
             if (tile !== bitmap) tile.recycle()
         }
         if (content != null) {
-            blocks.removeAll { (_, box) -> box.centerY() !in content.top until content.bottom ||
+            observations.removeAll { (_, box) -> box.centerY() !in content.top until content.bottom ||
                 box.centerX() !in content.left until content.right }
+        }
+        checkCurrent()
+        val blocks = when {
+            !trustedOnly -> observations.map { it.text to it.bounds }
+            progress != null -> trustedOcr(bitmap, observations).filter { it.first.any(Char::isLetter) }
+            else -> trustedOcr(bitmap, observations)
         }
         val accepted = mutableListOf<TranslationBlock>()
         val inferLanguage = source=="auto" || prefs.getBoolean("smartLanguage",false)
@@ -418,8 +432,8 @@ class TranslationEngine internal constructor(
             val (text, box) = item
             checkCurrent()
             if(raw){accepted.add(TranslationBlock(text,"",Rect(box)));continue}
-            if (script == "multi" && mixedOcrCode(text)) {
-                append(text, text, box)
+            if (text.none(Char::isLetter)) {
+                accepted.add(TranslationBlock(text,text,Rect(box)))
                 continue
             }
             val context = scene(lines, index)

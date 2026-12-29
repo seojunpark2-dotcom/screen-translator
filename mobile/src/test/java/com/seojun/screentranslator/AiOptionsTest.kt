@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AiOptionsTest {
+    @Test fun preserveSimpleObservationsWithoutRewritingCommandsOrQuestions() {
+        val opt = AiOptions(manga=true)
+        assertEquals("You look nervous.", opt.observationLine("YOU LOOK\nNERVOUS.","auto","ko"))
+        assertEquals("You seem a bit tired.", opt.observationLine("You seem a bit tired.","en","ko"))
+        for (line in listOf("You look nervous?", "You don't look nervous.", "You look up.",
+                "You look nervous. Relax.", "Look happy.", "You look like her.")) {
+            assertNull(opt.observationLine(line,"en","ko"))
+        }
+        for (other in listOf(opt.copy(voice=1), opt.copy(style=2), opt.copy(natural=false),
+                opt.copy(custom="Please use titles"))) {
+            assertNull(other.observationLine("You look tired.","en","ko"))
+        }
+        assertNull(opt.observationLine("You look tired.","en","ja"))
+    }
+
     @Test fun applyTermsToKoreanLineAndTranslateOnlyTheEnglishLine() {
         val original = "AI 문체 번역\nRun!"
         val result = translateMixedBlock(original, Glossary(mapOf("AI" to "인공지능"))) {
@@ -71,8 +86,11 @@ class AiOptionsTest {
     }
     @Test fun preservingHonorificsDoesNotDisableKoreanChatOrForceItOnFormalText() {
         val opt = AiOptions(honorifics = true, manga = true)
-        val chat = opt.task("auto", "ko")
-        assertTrue("반말" in chat && "높임말" in chat && "채팅" in chat)
+        val chat = opt.task("auto", "ko", hasScene=true)
+        assertTrue("친구 사이의 편한 반말" in chat && "높임말" in chat)
+        assertTrue("comic dialogue" in chat && "Translate only" in chat)
+        assertTrue("채팅" in opt.task("auto","ko"))
+        assertTrue("채팅" in opt.copy(manga=false).task("auto","ko"))
         assertTrue("직역" in chat)
         assertFalse("직역" in opt.copy(natural=false).task("en", "ko"))
         val formal = opt.copy(voice=1).task("en", "ko")
@@ -113,6 +131,17 @@ class AiOptionsTest {
         assertFalse(mixedOcrCode("ID 1"))
         assertFalse(mixedOcrCode("I HAVE २ BOOKS"))
         assertFalse(mixedOcrCode("날씨 어때?"))
+    }
+
+    @Test fun englishDialogueCaseLeavesCodesAndLiteralModeAlone() {
+        val opt = AiOptions(manga = true)
+        assertEquals("Are you sure?", opt.caption("ARE YOU\nSURE?", "auto"))
+        assertEquals("Can I ask you?", opt.caption("CAN I ASK YOU?", "en"))
+        assertEquals("USB C 3.0", opt.caption("USB C 3.0", "auto"))
+        assertEquals("ARE YOU SURE?", opt.copy(voice = 4).caption("ARE YOU SURE?", "en"))
+        assertEquals("ARE YOU SURE?", opt.copy(natural = false).caption("ARE YOU SURE?", "en"))
+        assertEquals("OPEN /TMP", opt.caption("OPEN /TMP", "en"))
+        assertEquals("ARE YOU SURE?", opt.copy(manga=false).caption("ARE YOU SURE?", "en"))
     }
 
     @Test fun longInputsArePreservedAndBounded() {

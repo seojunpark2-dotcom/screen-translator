@@ -72,10 +72,15 @@ class MainActivity : Activity() {
         }
         ReviewReminder.restore(this)
         previous=state?.getString("previous")?:"홈"
+        styleParent=state?.getString("styleParent")?:"설정"
         pendingAction=state?.getInt("action",-1)?:-1
         source = prefs.getString("source", "auto")!!; target = prefs.getString("target", "ko")!!
         draft = state?.getString("draft") ?: ""
-        tab=state?.getString("tab")?:"홈"
+        tab=when (val restored=state?.getString("tab")) {
+            null -> "홈"
+            "간단한 모드 스타일" -> ToolPanels.STYLE_MENU
+            else -> restored
+        }
         engine = TranslationEngine(this); history = HistoryStore(this)
         speech = TextToSpeech(this) { speechReady = it == TextToSpeech.SUCCESS }
         render()
@@ -87,7 +92,14 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onSaveInstanceState(outState: Bundle) { outState.putString("tab",tab);outState.putString("previous",previous);outState.putInt("action",pendingAction);outState.putString("draft", draft); super.onSaveInstanceState(outState) }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("tab",tab)
+        outState.putString("previous",previous)
+        outState.putString("styleParent",styleParent)
+        outState.putInt("action",pendingAction)
+        outState.putString("draft",draft)
+        super.onSaveInstanceState(outState)
+    }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleIncoming(intent) }
     private fun handleIncoming(incoming: Intent) {
         when(incoming.action){
@@ -117,10 +129,12 @@ class MainActivity : Activity() {
         setBounds(0,0,dp(size),dp(size));setTint(tint)
     }
     private var previous = "홈"
+    private var styleParent = "설정"
     private var pendingAction = -1
     private val library by lazy { LibraryTabs(this,dark) }
     private val wordsPage by lazy { WordBook(this,dark,::route) }
     private fun navigate(name:String) {
+        if(name==ToolPanels.STYLE_MENU && tab !in ToolPanels.stylePages && tab!=name) styleParent=tab
         if(tab in HomeRules.tabs) previous=tab
         searchText=""
         tab=name
@@ -129,6 +143,8 @@ class MainActivity : Activity() {
     @Deprecated("Framework navigation")
     override fun onBackPressed(){
         if(tab=="홈"||intent.action==Intent.ACTION_PROCESS_TEXT) finish()
+        else if(tab in ToolPanels.stylePages) navigate(ToolPanels.STYLE_MENU)
+        else if(tab==ToolPanels.STYLE_MENU) navigate(styleParent)
         else navigate(HomeRules.parent(tab,previous))
     }
 
@@ -226,7 +242,7 @@ class MainActivity : Activity() {
             } else { @Suppress("DEPRECATION") v.setPadding(0,insets.systemWindowInsetTop,0,insets.systemWindowInsetBottom) }
             insets
         }
-        if(tab !in listOf("플로팅 버튼 스타일","간단한 모드 스타일"))
+        if(tab!="플로팅 버튼 스타일")
             root.addView(dash.heading(tab),-1,dp(if(tab=="라이브러리")56 else 60))
         if(tab in listOf("텍스트","채팅 번역","사진")){
             root.addView(dash.languages(languageName(source),languageName(target)),LinearLayout.LayoutParams(-1,-2).apply{
@@ -272,7 +288,8 @@ class MainActivity : Activity() {
             "즐겨찾기"->wordsPage.show(content)
             "단어장 관리"->historyPage(true)
             "고급 설정" -> settingsPage()
-            in HomeRules.cards->ToolPanels(this,dark,::route).show(tab,content)
+            ToolPanels.STYLE_MENU, in ToolPanels.stylePages, in HomeRules.cards ->
+                ToolPanels(this,dark,::route).show(tab,content)
             else -> SettingsPanels(this,dark,::route).show(tab,content)
         }
         if(tab=="홈"||tab=="라이브러리"||tab=="즐겨찾기"){
@@ -572,7 +589,7 @@ class MainActivity : Activity() {
                         status.text="사진 속 글자를 읽는 중…"
                         engine.scan(picture,prefs.getString("script","multi")!!,false,{blocks->
                             process(blocks.joinToString("\n"){it.original})
-                        },::failure)
+                        },::failure,trustedOnly=translate)
                     }
                 }.show()
         }
@@ -815,8 +832,7 @@ class MainActivity : Activity() {
         option("제스처 동작","motionAction",actions,0)
         content.item(label("인식과 번역 결과",17f,tone))
         toggle("작은 글자 확대 인식","enhance",false)
-        option("번역 배경","resultStyle",listOf("밝게","어둡게","민트","게임 · 반투명 자막"),0)
-        slider("번역 글자 크기 (%)","fontScale",100,70,150)
+        content.item(button(ToolPanels.STYLE_MENU){route(ToolPanels.STYLE_MENU)})
         slider("플로팅 버튼 크기", "bubbleSize", 56, 40, 88)
         slider("플로팅 버튼 불투명도", "bubbleAlpha", 90, 25, 100)
         slider("자동 번역 간격 (초)", "interval", 3, 2, 15)

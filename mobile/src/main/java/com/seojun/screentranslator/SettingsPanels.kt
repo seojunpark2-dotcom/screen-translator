@@ -34,7 +34,6 @@ internal class SettingsPanels(
         when (page) {
             "설정" -> settings()
             "플로팅 버튼 스타일" -> floatingStyle()
-            "간단한 모드 스타일" -> simpleStyle()
             "AI 번역 설정" -> aiSettings()
             "이름 및 용어" -> glossary()
         }
@@ -179,7 +178,7 @@ internal class SettingsPanels(
         link("AI 모델", "다운로드 및 선택 · ${ModelStore.label(activity)}")
         link("AI 번역 설정", "문체, 호칭 및 텍스트 수정")
         link("이름 및 용어", "이름과 용어의 번역을 고정하여 모든 번역에 적용")
-        link("간단한 모드 스타일", "인식 결과의 배경색과 텍스트색상 설정")
+        link(ToolPanels.STYLE_MENU, "글자와 배경을 한 번에 설정하거나 번역 방식별로 조절하세요.")
         link("입력창 번역", "텍스트를 선택한 뒤 번역 메뉴를 눌러 번역하고 편집 가능한 입력창에 적용합니다.")
         toggle("autoTts", "자동 텍스트 음성 변환", "활성화된 경우, 앱은 자동으로 시스템의 TTS 엔진을 사용하여 번역된 텍스트를 말합니다")
         toggle("singleApp", "단일 앱 화면 캡처 활성화", "모든 앱에서 사용의 편의를 위해 기본적으로 전체 화면 캡처만 활성화되어 있습니다. 여기서 단일 앱 화면 캡처를 활성화할 수 있습니다.")
@@ -334,71 +333,5 @@ internal class SettingsPanels(
         toggle("hideBubble","플로팅 버튼 숨기기","알림에서 다시 표시할 수 있습니다. 알림 권한이 없으면 플로팅 버튼은 계속 표시됩니다.")
         slider("bubbleSize","플로팅 버튼 크기","플로팅 버튼의 표시 크기",56,40..88)
         link("버블 디자인","플로팅 버튼의 모양을 선택합니다.")
-    }
-
-    private fun simpleStyle() {
-        val defaultText = 0xffeae1db.toInt()
-        val defaultBg = 0xff28231f.toInt()
-        val fg = prefs.getInt("simpleForeground",defaultText)
-        val bg = prefs.getInt("simpleBackground",defaultBg)
-        val previewText = textLabel("어디서든지 텍스트를 번역하세요.", prefs.getInt("simpleSize",16), fg).apply {
-            setPadding(dp(15),dp(10),dp(15),dp(10))
-            background = shape(bg,10)
-        }
-        preview(previewText)
-        fun swatch(key: String, title: String, summary: String, current: Int) {
-            val chip = TextView(activity).apply {
-                background = shape(current,16).apply { setStroke(dp(1),muted) }
-                width = dp(32)
-                height = dp(32)
-            }
-            card(title,summary,trailing = chip) {
-                val colors = intArrayOf(defaultText,defaultBg,Color.BLACK,Color.WHITE,accent,
-                    0xffffbe32.toInt(),0xff7db9ff.toInt(),0xff479674.toInt(),0xffeb6772.toInt())
-                val grid = GridLayout(activity).apply {
-                    columnCount = 3
-                    setPadding(dp(20),dp(16),dp(20),dp(16))
-                }
-                val dialog = AlertDialog.Builder(activity).setTitle(title).setView(grid)
-                    .setNegativeButton("취소",null).create()
-                for (color in colors) {
-                    val tile = View(activity).apply {
-                        background = shape(color,28).apply { setStroke(dp(1),muted) }
-                        contentDescription = "#%06X".format(color and 0xffffff)
-                        setOnClickListener {
-                            val result = if(key == "simpleBackground")
-                                (color and 0xffffff) or (prefs.getInt(key,current) and 0xff000000.toInt()) else color
-                            prefs.edit().putInt(key,result).apply()
-                            dialog.dismiss()
-                            action("새로고침")
-                        }
-                    }
-                    grid.addView(tile,GridLayout.LayoutParams().apply {
-                        height = dp(48)
-                        width = dp(48)
-                        setMargins(dp(6),dp(6),dp(6),dp(6))
-                    })
-                }
-                dialog.show()
-            }
-        }
-        section("텍스트")
-        swatch("simpleForeground","텍스트 색상","번역 표시줄의 텍스트 색상을 설정하세요.",fg)
-        slider("simpleSize","텍스트 크기","표시 중에 텍스트 크기는 화면 크기에 따라 자동으로 조정됩니다.",16,10..36) {
-            previewText.textSize = it.toFloat()
-        }
-        section("배경")
-        swatch("simpleBackground","배경 색상","번역 표시줄의 배경 색상을 설정하세요.",bg)
-        slider("simpleOpacity","배경 투명도","번역 표시줄의 배경 투명도를 설정하세요.",100,0..100 step 10,
-            { (it/100f).toString() }) { opacity ->
-            val fill = (bg and 0xffffff) or ((opacity * 255 / 100) shl 24)
-            prefs.edit().putInt("simpleBackground",fill).apply()
-            previewText.background = shape(fill,10)
-        }
-        card("초기화","위의 설정을 지우고 기본 스타일로 복원합니다.") {
-            prefs.edit().remove("simpleBackground").remove("simpleForeground")
-                .remove("simpleSize").remove("simpleOpacity").apply()
-            action("새로고침")
-        }
     }
 }

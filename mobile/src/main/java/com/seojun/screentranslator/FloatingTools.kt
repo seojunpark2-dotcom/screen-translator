@@ -15,7 +15,8 @@ class FloatingTools(
     private val mode:Mode,
     private val close:()->Unit,private val copy:(String)->Unit,
     private val speak:(String)->Unit,private val save:(TranslationBlock)->Unit,
-    private val translate:(String,(String)->Unit)->Unit
+    private val translate:(String,(String)->Unit)->Unit,
+    private val sample: Int? = null
 ):FrameLayout(context){
     enum class Mode { COPY,WORD,PHRASE }
     private val selected=CopySelection(blocks.map{it.original})
@@ -103,16 +104,6 @@ class FloatingTools(
             setTextColor(ink);textSize=if(mode==Mode.COPY)16f else 19f
             if(mode!=Mode.COPY)setTypeface(null,Typeface.BOLD)
             if(mode==Mode.PHRASE)gravity=Gravity.CENTER
-            val prefs = context.getSharedPreferences("settings",0)
-            if(mode == Mode.PHRASE && prefs.getInt("displayMode",0) == 0) {
-                val fill = prefs.getInt("simpleBackground",0xff28231f.toInt())
-                panel.background = bg(fill,10)
-                panel.elevation = 0f
-                typeface = Typeface.DEFAULT
-                textSize = prefs.getInt("simpleSize",16).coerceIn(10,36).toFloat()
-                setTextColor(prefs.getInt("simpleForeground",0xffeae1db.toInt()))
-                if(Color.alpha(fill) < 128) setShadowLayer(dp(2).toFloat(),0f,1f,Color.BLACK)
-            }
             setTextIsSelectable(true);setPadding(dp(6),dp(6),dp(6),dp(6))
             maxHeight=dp(120);movementMethod=android.text.method.ScrollingMovementMethod()
         }
@@ -120,6 +111,32 @@ class FloatingTools(
             textSize=16f;setTextColor(ink);setTextIsSelectable(true)
             setPadding(dp(7),dp(5),dp(7),dp(5));background=bg(0xfff2f6f5.toInt(),6)
             maxHeight=dp(110);movementMethod=android.text.method.ScrollingMovementMethod()
+        }
+        if (mode != Mode.COPY) {
+            val style = FullOverlayStyle(context, StyleScope.DRAG)
+            val inkPaint = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG)
+            val fill = Paint()
+            style.applyTo(inkPaint, fill, sample)
+            val translated = if (mode == Mode.WORD) output else text
+            translated.apply {
+                setTextColor(inkPaint.color)
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, inkPaint.textSize)
+                typeface = inkPaint.typeface ?: Typeface.DEFAULT
+                paint.isFakeBoldText = inkPaint.isFakeBoldText
+                paint.isSubpixelText = inkPaint.isSubpixelText
+                if (fill.alpha < 128) setShadowLayer(dp(2).toFloat(),0f,1f,FullOverlayStyle.smartColors(inkPaint.color).second)
+                val padding = dp(5) + style.padding.roundToInt()
+                setPadding(padding,padding,padding,padding)
+            }
+            if (mode == Mode.PHRASE) {
+                panel.background = bg(fill.color,10)
+                panel.elevation = 0f
+            } else {
+                panel.background = bg(Color.TRANSPARENT)
+                panel.elevation = 0f
+                text.background = bg(Color.WHITE,6)
+                output.background = bg(fill.color,6)
+            }
         }
         if(mode==Mode.COPY){
             row(action("초기화"){selected.reset();update()},action("전체 선택"){selected.all();update()},
@@ -139,7 +156,8 @@ class FloatingTools(
             val block=blocks.first()
             text.text=if(mode==Mode.WORD)block.original else block.translated
             output.text=if(mode==Mode.WORD)block.translated else block.original
-            output.visibility=if(mode==Mode.WORD)VISIBLE else GONE
+            val showOriginal = context.getSharedPreferences("settings",0).getInt("displayMode",0) == 1
+            output.visibility=if(mode==Mode.WORD || showOriginal)VISIBLE else GONE
             panel.addView(text);panel.addView(output)
             row(action("복사"){copy(block.translated)},action("단어장"){save(block)},
                 action("듣기"){speak(block.original)},action(if(mode==Mode.WORD)"닫기" else "원문"){

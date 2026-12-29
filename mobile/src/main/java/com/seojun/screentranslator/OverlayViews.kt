@@ -41,22 +41,22 @@ class ResultOverlayView(
     context: Context,
     private val captureWidth: Int = 0,
     private val captureHeight: Int = 0,
-    private val fullScreen: Boolean = false
+    fullScreen: Boolean = false,
+    scope: StyleScope = if (fullScreen) StyleScope.SCREEN else StyleScope.AREA
 ): View(context) {
     private val screenOrigin=IntArray(2)
     var blocks: List<TranslationBlock> = emptyList()
     var imageWidth=1;var imageHeight=1
-    var autoArea=false
     var outline:PixelRegion?=null
     var samples:List<Int?> = emptyList()
-    private val fullStyle=FullOverlayStyle(context,fullScreen)
+    private val fullStyle=FullOverlayStyle(context,scope)
     private var coverShader: BitmapShader? = null
     private var coverOpacity = 1f
     private val coverPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val filters = mutableMapOf<Int, ColorMatrixColorFilter>()
 
     fun setCoverSource(bitmap: Bitmap?, opacity: Float) {
-        if (!fullStyle.cover || bitmap == null || opacity !in 0.5f..1f) return
+        if (fullStyle.opacity != 100 || bitmap == null || opacity !in 0.5f..1f) return
         coverOpacity = opacity
         coverShader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         coverPaint.shader = coverShader
@@ -69,16 +69,7 @@ class ResultOverlayView(
     var displayWidth=0f;var displayHeight=0f
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
     private val preferences=context.getSharedPreferences("settings",0)
-    private val style=preferences.getInt("resultStyle",0)
-    private val custom = preferences.getInt("displayMode",0) == 0
-    private val fill = when(style){1->0xff222929.toInt();2->0xffd8ffef.toInt();3->0xb01b1b1b.toInt();else->Color.WHITE}
-    private val backgroundColor = if(custom) preferences.getInt("simpleBackground",fill) else fill
-    private val fontScale=preferences.getInt("fontScale",100).coerceIn(70,150)/100f
-    private val textPaint=TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color=if(this@ResultOverlayView.style==1 || this@ResultOverlayView.style==3)Color.WHITE else Color.rgb(20,40,30)
-        if(custom) color=preferences.getInt("simpleForeground",color)
-        if(this@ResultOverlayView.style==3)setShadowLayer(3f,0f,2f,Color.BLACK)
-    }
+    private val textPaint=TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val hitBoxes=mutableListOf<Pair<RectF,TranslationBlock>>()
     fun blockAt(x:Float,y:Float)=hitBoxes.lastOrNull{it.first.contains(x,y)}?.second
     fun drawnRegions(): List<PixelRegion> = hitBoxes.map { (box, _) ->
@@ -114,21 +105,17 @@ class ResultOverlayView(
             canvas.drawRect(r.left.toFloat(),r.top.toFloat(),r.right.toFloat(),r.bottom.toFloat(),edge)
         }
         for((index,block) in blocks.withIndex()) {
+            if (block.bounds.isEmpty || block.original.isBlank() || block.translated.isBlank()) continue
+            if (!original && block.original.trim() == block.translated.trim()) continue
             val r=RectF(offsetX+block.bounds.left*sx,offsetY+block.bounds.top*sy,offsetX+block.bounds.right*sx,offsetY+block.bounds.bottom*sy)
             val text=if(original) block.original else block.translated
             val sample=samples.getOrNull(index)
-            fullStyle.sourceMask(autoArea,sample)?.let { color ->
-                paint.color=color
-                canvas.drawRect(r,paint)
-            }
             if (fullStyle.cover) r.inset(-fullStyle.padding, -fullStyle.padding)
             else r.inset(-5f,-4f)
             val available=max(46f,r.width()-8)
             r.right=r.left+available+8
             if(r.right>width)r.offset(width-r.right,0f)
-            textPaint.textSize=fontScale*(min(18f*resources.displayMetrics.scaledDensity,max(12f*resources.displayMetrics.scaledDensity,r.height()*0.7f)))
-            paint.color=backgroundColor
-            if(samples.isNotEmpty())fullStyle.applyTo(textPaint,paint,autoArea,sample)
+            fullStyle.applyTo(textPaint,paint,sample)
             fun wrap()=StaticLayout.Builder.obtain(text,0,text.length,textPaint,available.toInt()).setAlignment(Layout.Alignment.ALIGN_CENTER).setIncludePad(false).build()
             var layout=wrap()
             val minSize=9f*resources.displayMetrics.scaledDensity
@@ -155,8 +142,18 @@ class ResultOverlayView(
     }
 }
 
-class ImageTranslationView(context: Context,private val bitmap: Bitmap,blocks: List<TranslationBlock>): android.widget.FrameLayout(context) {
-    private val overlay=ResultOverlayView(context).apply { this.blocks=blocks;imageWidth=bitmap.width;imageHeight=bitmap.height }
+class ImageTranslationView(context: Context,private val bitmap: Bitmap,blocks: List<TranslationBlock>,
+                           scope: StyleScope = StyleScope.PHOTO): android.widget.FrameLayout(context) {
+    private val overlay=ResultOverlayView(context,scope=scope).apply {
+        this.blocks=blocks
+        imageWidth=bitmap.width
+        imageHeight=bitmap.height
+        samples=blocks.map { block ->
+            if (bitmap.config == Bitmap.Config.HARDWARE) null else bitmap.getPixel(
+                block.bounds.left.coerceIn(0, imageWidth - 1), block.bounds.top.coerceIn(0, imageHeight - 1)
+            )
+        }
+    }
     init {
         addView(object: View(context) { private val paint=Paint(Paint.FILTER_BITMAP_FLAG)
             override fun onDraw(canvas: Canvas) {

@@ -185,11 +185,10 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     private var previousPage: PageResult?=null
     private var activeProfile: CaptureProfile?=null
     private var lastSaved=""
-    private val fullDisplayKeys=setOf("fullWhite","fullSharp","fullCover","fullPadding","fullSmart","fullTextSize",
-        "fullBold","fullBackground","fullTextColor")
     private val settingsChanged=SharedPreferences.OnSharedPreferenceChangeListener { _,key ->
         if(!stopped && continuous && !prefs.getBoolean("fullContinuous",true)) pauseCapture(true)
-        else if(!stopped && continuous && key in fullDisplayKeys && watch!=null) invalidateTranslation()
+        else if(!stopped && automatic && StylePrefs.affects(prefs,
+                if(selected==null) StyleScope.SCREEN else StyleScope.AREA,key)) invalidateTranslation()
         else if(!stopped && activeProfile?.let { it != profile() } == true) invalidateTranslation()
     }
     private val showProgress=Runnable {
@@ -279,7 +278,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         val attempt=recovery.arm() ?: return
         detachReader()
         val live=continuous
-        val keepSource=live && !prefs.getBoolean("fullWhite",true) && prefs.getBoolean("fullCover",!prefs.getBoolean("fullTransparent",false))
+        val keepSource=live && FullOverlayStyle(this).let { !it.white && it.opacity==100 }
         val epoch=session.current()
         try {
             val next=ImageReader.newInstance(captureWidth,captureHeight,PixelFormat.RGBA_8888,3)
@@ -727,6 +726,10 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             val word=point!=null && requested.words
             val width=bitmap.width;val height=bitmap.height
             engine.scan(bitmap,script,word,{raw->
+                val sample=point?.let { p ->
+                    bitmap.getPixel((p.x.toLong()*width/captureWidth).toInt().coerceIn(0,width-1),
+                        (p.y.toLong()*height/captureHeight).toInt().coerceIn(0,height-1))
+                }
                 bitmap.recycle()
                 if(!current())return@scan
                 if(raw.isEmpty()){fail("인식된 글자가 없습니다.");return@scan}
@@ -740,17 +743,19 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                 }else{
                     val x=point.x.toFloat()*width/captureWidth
                     val y=point.y.toFloat()*height/captureHeight
-                    val best=raw.minBy{b->
-                        val dx=max(0f,max(b.bounds.left-x,x-b.bounds.right))
-                        val dy=max(0f,max(b.bounds.top-y,y-b.bounds.bottom))
-                        dx*dx+dy*dy
+                    val boxes=raw.map { b -> b.bounds.let { PixelRegion(it.left,it.top,it.right,it.bottom) } }
+                    val nearest=CaptureGeometry.nearest(boxes,x,y,dp(12)*width.toFloat()/captureWidth)
+                    if(nearest==null){
+                        fail("놓은 위치에 글자가 없습니다.")
+                        return@scan
                     }
+                    val best=raw[nearest]
                     fun translatePoint(language:String){
                         if(!current())return
                         engine.translatePoint(best,if(word)emptyList() else raw,language,target,{meaning->
                             if(!current())return@translatePoint
                             val block=best.copy(translated=meaning)
-                            present(listOf(block),width,height,if(word)FloatingTools.Mode.WORD else FloatingTools.Mode.PHRASE,language,target)
+                            present(listOf(block),width,height,if(word)FloatingTools.Mode.WORD else FloatingTools.Mode.PHRASE,language,target,sample)
                             autoSpeak(meaning,target)
                             if(prefs.getBoolean("saveHistory",true))record(block,language,target,false)
                         },::fail)
@@ -761,7 +766,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                         engine.sourceLanguage(row,::translatePoint,::fail)
                     } else translatePoint(source)
                 }
-            },::fail)
+            },::fail,trustedOnly=point!=null && !word)
             return
         }
         val previous=previousPixels
@@ -826,7 +831,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             if(favorite)main.post{if(!stopped)toast(if(saved)"단어장에 저장했습니다." else "저장 실패")}
         }
     }
-    private fun present(blocks:List<TranslationBlock>,width:Int,height:Int,mode:FloatingTools.Mode,source:String,target:String){
+    private fun present(blocks:List<TranslationBlock>,width:Int,height:Int,mode:FloatingTools.Mode,source:String,target:String,sample:Int?=null){
         busy=false
         val view=FloatingTools(this,blocks,captureWidth,captureHeight,width,height,mode,
             close={pauseCapture(true)},
@@ -848,7 +853,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                 } else read(source)
             },
             save={record(it,source,target,true)},
-            translate={v,show->engine.translate(v,source,target,show,show)})
+            translate={v,show->engine.translate(v,source,target,show,show)},sample=sample)
         tools=view
         windows.addView(view,params(-1,-1))
         showBubble()
@@ -949,7 +954,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         if(blocks.isEmpty()) { if(!automatic) toast("번역할 다른 언어를 찾지 못했습니다. OCR 설정을 확인하세요.") }
         else {
             val view=ResultOverlayView(this,captureWidth,captureHeight,fullScreen=selected==null).apply { this.blocks=blocks;imageWidth=width;imageHeight=height
-                autoArea=automatic && selected!=null
+                val autoArea=automatic && selected!=null
                 samples=blocks.map{b->previousPixels?.sample(b.bounds.left,b.bounds.top)}
                 if(automatic && !continuous && selected==null)alpha=prefs.getInt("globalOpacity",100).coerceIn(10,100)/100f
                 if(autoArea && !prefs.getBoolean("areaHideRect",false))outline=selected

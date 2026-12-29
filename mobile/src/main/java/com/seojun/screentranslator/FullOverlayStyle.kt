@@ -23,45 +23,41 @@ internal data class OverlayStyle(val background: Int, val text: Int, val size: I
 }
 
 /** Take one preferences snapshot per overlay. No bitmap or screen samples are persisted. */
-internal class FullOverlayStyle(context: Context, fullScreen: Boolean = true) {
+internal class FullOverlayStyle(context: Context, scope: StyleScope = StyleScope.SCREEN) {
     private val metrics = context.resources.displayMetrics
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-    private val smart = prefs.getBoolean("fullSmart", true)
-    private val legacy = !fullScreen
-    val cover = fullScreen && prefs.getBoolean("fullCover", !prefs.getBoolean("fullTransparent", false))
-    val white = cover && prefs.getBoolean("fullWhite", true)
-    val sharp = fullScreen && prefs.getBoolean("fullSharp", true)
-    val padding = if (cover) prefs.getInt("fullPadding", 2).coerceIn(0, 8) * metrics.density else 0f
-    private val transparent = if (fullScreen) !cover else prefs.getBoolean("fullTransparent", true)
-    private val full = read("full", 0xff222222.toInt(), Color.WHITE, 14)
-    private val area = read("area", Color.WHITE, Color.BLACK, 13)
-
-    // The translation may extend beyond the OCR box. Mask only the source glyphs
-    // with the sampled color and leave the rest of the label transparent.
-    fun sourceMask(autoArea: Boolean, sampled: Int?): Int? =
-        if (legacy && !autoArea && transparent && smart && sampled != null) sampled or Color.BLACK else null
-
-    private fun read(prefix: String, background: Int, text: Int, size: Int) = OverlayStyle(
-        prefs.getInt(prefix + "Background", background), prefs.getInt(prefix + "TextColor", text),
-        prefs.getInt(prefix + "TextSize", size).coerceIn(8, 28), prefs.getBoolean(prefix + "Bold", false)
+    private val prefix = StylePrefs.prefix(prefs, scope)
+    private val smart = prefs.getBoolean(prefix + "Smart", true)
+    val cover = prefs.getBoolean(prefix + "Cover", !prefs.getBoolean("fullTransparent", false))
+    val white = cover && prefs.getBoolean(prefix + "White", true)
+    val sharp = prefs.getBoolean(prefix + "Sharp", true)
+    val padding = if (cover) prefs.getInt(prefix + "Padding", 2).coerceIn(0, 8) * metrics.density else 0f
+    val opacity = when {
+        !cover -> 0
+        white -> 100
+        else -> prefs.getInt(prefix + "Opacity", 100).coerceIn(0, 100)
+    }
+    private val configured = OverlayStyle(
+        prefs.getInt(prefix + "Background", 0xff222222.toInt()),
+        prefs.getInt(prefix + "TextColor", Color.WHITE),
+        prefs.getInt(prefix + "TextSize", 14).coerceIn(8, 36),
+        prefs.getBoolean(prefix + "Bold", false)
     )
 
-    fun applyTo(textPaint: TextPaint, fill: Paint, autoArea: Boolean, sampled: Int?) {
-        val base = when {
-            autoArea -> area
-            white -> full.copy(background = Color.WHITE, text = Color.BLACK)
-            else -> full.adapt(sampled, smart, transparent)
-        }
-        val style = if (sharp && !autoArea && cover) base.sharpen() else base
-        if (sharp && !autoArea) {
+    fun applyTo(textPaint: TextPaint, fill: Paint, sampled: Int?) {
+        val base = if (white) configured.copy(background = Color.WHITE, text = Color.BLACK)
+            else configured.adapt(sampled, smart, !cover)
+        val style = if (sharp && cover) base.sharpen() else base
+        if (sharp) {
             textPaint.typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
             textPaint.isSubpixelText = true
         }
         fill.color = style.background
+        fill.alpha = opacity * 255 / 100
         textPaint.color = style.text
         textPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, style.size.toFloat(), metrics)
         textPaint.isFakeBoldText = style.bold
-        if (Color.alpha(style.background) < 128) {
+        if (fill.alpha < 128) {
             textPaint.setShadowLayer(1.3f * metrics.density, 0f, 0f, smartColors(style.text).second)
         } else textPaint.clearShadowLayer()
     }

@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureGeometryTest {
+    @Test fun droppingOnEmptySpaceDoesNotPickAnUnrelatedCaption() {
+        val boxes = listOf(PixelRegion(10,20,60,45), PixelRegion(10,300,100,315))
+        assertNull(CaptureGeometry.nearest(boxes, 40f, 199f, 8f))
+        assertNull(CaptureGeometry.nearest(emptyList(), 40f, 32f, 8f))
+        assertEquals(0,CaptureGeometry.nearest(boxes, 40f, 42f, 8f))
+        assertEquals(1,CaptureGeometry.nearest(boxes, 106f, 313f, 8f))
+    }
     @Test fun reversedDragIsNormalizedAndClamped() {
         assertEquals(PixelRegion(0, 20, 100, 80), CaptureGeometry.region(120f, 80f, -5f, 20f, 100, 200))
     }
