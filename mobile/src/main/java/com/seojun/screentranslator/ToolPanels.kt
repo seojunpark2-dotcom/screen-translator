@@ -222,17 +222,19 @@ internal class ToolPanels(val activity: Activity, val dark: Boolean, val action:
 
     private fun fullscreen() {
         preview()
+        toggle("fullContinuous", true, "연속 번역",
+            "스크롤하거나 페이지를 넘기면 자동으로 다시 번역합니다. 플로팅 버튼을 한 번 누르면 일시정지하고, 알림에서 ‘종료’를 누르면 화면 공유가 끝납니다. 끄면 현재 화면만 한 번 번역합니다.")
         heading("디스플레이")
         toggle("fullTransparent", true, "투명 배경", "전체 화면 번역이 활성화되면 텍스트는 투명 배경을 사용합니다.")
         toggle("fullSmart", true, "🌟 스마트 배경 🌟",
             "텍스트 배경과 색상을 자동으로 인식합니다. 이를 활성화하면 아래에서 설정한 텍스트 색상 및 배경이 무시됩니다")
-        heading("컨트롤")
-        toggle("fullSwipe", false, "닫기 위해 위로 스와이프하세요", "전체 화면 번역 페이지를 닫으려면 위로 스와이프하세요")
+        heading("한 번만 번역할 때의 조작")
+        toggle("fullSwipe", false, "위로 밀어 닫기", "번역 화면을 위로 밀면 결과가 닫힙니다.")
         toggle("fullHideSettings", false, "설정 버튼 숨기기",
-            "번역 페이지에는 설정 버튼이 표시되지 않습니다. 앱의 홈페이지에서 설정을 구성할 수 있습니다.")
+            "홈의 ‘전체 번역’ 카드에서 톱니바퀴를 눌러 설정을 열 수 있습니다.")
         toggle("fullHideClose", false, "닫기 버튼 숨기기",
-            "번역 페이지에는 닫기 버튼이 표시되지 않습니다. 플로팅 버튼으로도 닫을 수 있습니다.")
-        toggle("fullBlankClose", false, "빈 영역을 클릭하여 닫기", "텍스트가 없는 빈 영역을 클릭하여 글로벌 번역 페이지를 닫기")
+            "닫기 버튼을 숨기면 빈 곳을 눌러 결과를 닫을 수 있습니다.")
+        toggle("fullBlankClose", false, "빈 곳을 눌러 닫기", "번역문이 없는 곳을 누르면 결과가 닫힙니다.")
         typography(false)
     }
 

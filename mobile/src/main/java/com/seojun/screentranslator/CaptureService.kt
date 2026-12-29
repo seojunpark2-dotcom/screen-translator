@@ -13,7 +13,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.view.*
 import android.widget.*
-import java.util.concurrent.atomic.AtomicBoolean
+import android.media.Image
 import kotlin.math.*
 
 fun bubbleArt(context:Context, name:String?=null):android.graphics.drawable.Drawable {
@@ -114,6 +114,14 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         asking=false
         when(index){
             -1->showBubble()
+            0->{
+                if(continuous && prefs.getBoolean("fullContinuous",true))return
+                pauseCapture(true)
+                selected=null
+                continuous=prefs.getBoolean("fullContinuous",true)
+                automatic=continuous
+                requestCapture()
+            }
             1->selectArea()
             2->showMenu()
             3->if(automatic)pauseCapture(true) else {pauseCapture(true);selected=null;automatic=true;requestCapture()}
@@ -148,14 +156,19 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     private val main=Handler(Looper.getMainLooper())
     private var projection: MediaProjection?=null
     private var display: VirtualDisplay?=null
-    private var reader: ImageReader?=null
+    @Volatile private var reader: ImageReader?=null
     private var bubble: TextView?=null
     private var bubbleParams: WindowManager.LayoutParams?=null
     private var resultView: ResultOverlayView?=null
     private var selectionView: View?=null
     private var menuView: View?=null
     private var selected: PixelRegion?=null
-    private val pending=AtomicBoolean(false)
+    private var continuous=false
+    private var watch: ScreenWatch?=null
+    private var refreshing=false
+    private val refreshDelay=RefreshDelay()
+    private val recovery=FrameRecovery()
+    private var lastError: String?=null
     private var busy=false
     private var processingFrame=false
     private var automatic=false
@@ -168,13 +181,15 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     private var activeProfile: CaptureProfile?=null
     private var lastSaved=""
     private val settingsChanged=SharedPreferences.OnSharedPreferenceChangeListener { _,_ ->
-        if(!stopped && activeProfile?.let { it != profile() } == true) invalidateTranslation()
+        if(!stopped && continuous && !prefs.getBoolean("fullContinuous",true)) pauseCapture(true)
+        else if(!stopped && activeProfile?.let { it != profile() } == true) invalidateTranslation()
     }
     private val showProgress=Runnable {
         if(!stopped && busy && processingFrame)showBubble()
     }
     private val screenOff=object: BroadcastReceiver() { override fun onReceive(context: Context?,intent: Intent?) { stopTranslation() } }
-    private val timeout=Runnable { if(pending.getAndSet(false)) finishFailure("화면을 가져오지 못했습니다. 캡처 권한과 보안 화면 여부를 확인하세요.") }
+    private val arm=Runnable { if(busy && !processingFrame && !stopped) armReader() }
+    private val timeout=Runnable { if(busy && !processingFrame && !stopped) retryCapture() }
     private val repeat=Runnable { if(automatic)requestCapture() }
     private val projectionCallback=object: MediaProjection.Callback() {
         override fun onStop() { stopTranslation() }
@@ -218,9 +233,8 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             projection=getSystemService(MediaProjectionManager::class.java).getMediaProjection(Activity.RESULT_OK,data)
             projection!!.registerCallback(projectionCallback,main)
             val metrics=displaySize();captureWidth=metrics.first;captureHeight=metrics.second
-            val imageReader=newReader(captureWidth,captureHeight);reader=imageReader
             display=projection!!.createVirtualDisplay("Screen translation",captureWidth,captureHeight,resources.displayMetrics.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,imageReader.surface,null,main)
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,null,null,main) ?: error("화면 공유를 시작할 수 없습니다.")
             if(prefs.getBoolean("shake",false)||prefs.getBoolean("flip",false)){
                 val sensors=getSystemService(android.hardware.SensorManager::class.java)
                 sensors.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)?.let{sensors.registerListener(this,it,android.hardware.SensorManager.SENSOR_DELAY_UI)}
@@ -231,7 +245,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             }
             speech=android.speech.tts.TextToSpeech(this){canSpeak=it==android.speech.tts.TextToSpeech.SUCCESS}
             hidden=prefs.getBoolean("hideBubble",false) && getSystemService(NotificationManager::class.java).areNotificationsEnabled()
-            requestCapture()
+            requestCapture(afterConsent=true)
         } catch(e: Exception) { toast("화면 번역을 시작할 수 없습니다: ${e.message}");stopSelf() }
         return START_NOT_STICKY
     }
@@ -251,29 +265,143 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         val metrics=android.util.DisplayMetrics();@Suppress("DEPRECATION") windows.defaultDisplay.getRealMetrics(metrics)
         return metrics.widthPixels to metrics.heightPixels
     }
-    private fun newReader(width: Int,height: Int): ImageReader = ImageReader.newInstance(width,height,PixelFormat.RGBA_8888,2).apply {
-        setOnImageAvailableListener({ source ->
-            val currentEpoch=session.current()
-            val frame=try { source.acquireLatestImage() } catch(_: IllegalStateException) { null } ?: return@setOnImageAvailableListener
-            if(!pending.getAndSet(false) || stopped) { frame.close();return@setOnImageAvailableListener }
-            try {
-                val plane=frame.planes[0];val padding=plane.rowStride-plane.pixelStride*frame.width
-                val padded=Bitmap.createBitmap(frame.width+padding/plane.pixelStride,frame.height,Bitmap.Config.ARGB_8888)
-                padded.copyPixelsFromBuffer(plane.buffer)
-                val cropped=Bitmap.createBitmap(padded,0,0,frame.width,frame.height)
-                if(cropped!==padded) padded.recycle()
-                val factor=min(1f,1600f/max(cropped.width,cropped.height))
-                val bitmap=if(factor<1) Bitmap.createScaledBitmap(cropped,(cropped.width*factor).toInt(),(cropped.height*factor).toInt(),true) else cropped
-                if(bitmap!==cropped) cropped.recycle()
-                main.post { if(!stopped && session.accepts(currentEpoch)) process(bitmap) else bitmap.recycle() }
-            } catch(e: Exception) { main.post { if(!stopped && session.accepts(currentEpoch)) finishFailure("화면 처리 실패: ${e.message}") } }
-            finally { frame.close() }
-        },imageHandler)
+    // Each request owns its output surface. Attaching it after our windows disappear
+    // asks the compositor for a frame even on a completely stationary page.
+    private fun armReader() {
+        val attempt=recovery.arm() ?: return
+        detachReader()
+        val live=continuous
+        val epoch=session.current()
+        try {
+            val next=ImageReader.newInstance(captureWidth,captureHeight,PixelFormat.RGBA_8888,3)
+            reader=next
+            // Only the image thread owns these three fields.
+            var first=true
+            var queued=false
+            var nextSampleAt=0L
+            val consume=Runnable {
+                queued=false
+                if(stopped || next!==reader || !session.accepts(epoch))return@Runnable
+                try {
+                    val frame=next.acquireLatestImage() ?: return@Runnable
+                    frame.use {
+                        val plane=it.planes.first()
+                        require(plane.pixelStride==4)
+                        val sample=if(live) ScreenSample.read(plane.buffer,it.width,it.height,plane.rowStride) else null
+                        if(first){
+                            val bitmap=frameBitmap(it)
+                            first=false
+                            main.post {
+                                if(next!==reader || stopped || !session.accepts(epoch) || !recovery.accept(attempt))bitmap.recycle()
+                                else {
+                                    main.removeCallbacks(timeout)
+                                    if(sample!=null){
+                                        watch=ScreenWatch(sample)
+                                        showBubble()
+                                        if(!hidden)watch?.presentBubble(SystemClock.elapsedRealtime())
+                                    }else detachReader()
+                                    process(bitmap)
+                                }
+                            }
+                        }else if(sample!=null){
+                            main.post {
+                                if(!stopped && next===reader && session.accepts(epoch)) observe(sample)
+                            }
+                        }
+                        nextSampleAt=SystemClock.uptimeMillis()+140
+                    }
+                } catch(_:Exception){
+                    main.post {
+                        if(next===reader && !stopped && session.accepts(epoch)){
+                            if(processingFrame || !busy) queueRefresh() else retryCapture()
+                        }
+                    }
+                }
+            }
+            next.setOnImageAvailableListener({ source ->
+                if(source!==reader || queued || (!first && !live))return@setOnImageAvailableListener
+                // Delay the read, not the notification. The final frame of a short swipe matters.
+                queued=true
+                imageHandler.postAtTime(consume,nextSampleAt)
+            },imageHandler)
+            checkNotNull(display).surface=next.surface
+            main.postDelayed(timeout,attempt.timeoutMs)
+        }catch(_:Exception){ retryCapture() }
     }
+
+    private fun frameBitmap(frame:Image):Bitmap {
+        val plane=frame.planes.first()
+        val data=packedRgba(plane.buffer,frame.width,frame.height,plane.rowStride)
+        val full=Bitmap.createBitmap(frame.width,frame.height,Bitmap.Config.ARGB_8888)
+        full.copyPixelsFromBuffer(data)
+        val factor=1600f/max(full.width,full.height)
+        if(factor>=1f)return full
+        return try {
+            Bitmap.createScaledBitmap(full,max(1,(full.width*factor).toInt()),max(1,(full.height*factor).toInt()),true)
+        } finally { full.recycle() }
+    }
+
+    private fun detachReader(){
+        val old=reader ?: return
+        reader=null
+        runCatching { display?.surface=null }
+        imageHandler.post { old.close() }
+    }
+
+    private fun retryCapture(){
+        main.removeCallbacks(timeout)
+        detachReader()
+        when(recovery.missed(continuous)){
+            FrameRecovery.Outcome.RETRY -> main.postDelayed(arm,120)
+            FrameRecovery.Outcome.WAIT_FOR_SCREEN -> {
+                busy=false
+                showBubble()
+                if(lastError==null){
+                    val message="화면을 기다리고 있습니다. 화면 공유 상태를 확인하세요."
+                    lastError=message
+                    toast(message)
+                }
+                main.postDelayed(repeat,2500)
+            }
+            FrameRecovery.Outcome.FAIL -> finishFailure("화면을 가져오지 못했습니다. 캡처 권한과 보안 화면 여부를 확인하세요.")
+        }
+    }
+
+    private fun observe(sample:ScreenSample){
+        val monitor=watch ?: return
+        val now=SystemClock.elapsedRealtime()
+        val changed=if(monitor.presenting(now)) {
+            val button=bubble?.takeIf { it.isShown }?.let { view ->
+                val pos=IntArray(2)
+                view.getLocationOnScreen(pos)
+                PixelRegion(pos[0]-8,pos[1]-8,pos[0]+view.width+8,pos[1]+view.height+8)
+            }
+            monitor.changed(sample,now,resultView?.drawnRegions().orEmpty(),button)
+        } else monitor.changed(sample,now)
+        if(changed)queueRefresh()
+    }
+
+    private fun queueRefresh(){
+        if(!continuous || stopped)return
+        if(!refreshing){
+            refreshing=true
+            main.removeCallbacks(showProgress)
+            // Invalidate the OCR callback without discarding the reader tracking the scroll.
+            engine.cancelPending()
+            busy=false
+            processingFrame=false
+            removeResults()
+            showBubble()
+        }
+        main.removeCallbacks(repeat)
+        main.postDelayed(repeat,refreshDelay.next(SystemClock.elapsedRealtime()))
+    }
+
     private fun resize(width: Int,height: Int) {
         if(width==captureWidth && height==captureHeight) return
         val hadArea=selected!=null || selectionView!=null
         val resumeAll=session.repeatAfterResize(automatic,hadArea)
+        val resumeContinuous=continuous && resumeAll
         val originalStart=startedAt
         // Once process() consumes the gesture, a retry could become a full-screen scan.
         val retryFirst=session.retryBeforeRecognition(busy,processingFrame,hadArea) && previousPixels==null
@@ -284,7 +412,8 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         pauseCapture(true)
         selected=null
         automatic=resumeAll
-        if(resumeAll && originalStart!=0L){
+        continuous=resumeContinuous
+        if(resumeAll && !continuous && originalStart!=0L){
             startedAt=originalStart
             main.postDelayed(autoStop,autoRemaining(startedAt,SystemClock.elapsedRealtime(),prefs.getInt("globalMinutes",30)))
         }
@@ -293,11 +422,9 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         removeResults();removeSelection()
         captureWidth=width;captureHeight=height
         try {
-            val old=reader;val next=newReader(width,height);reader=next
-            display?.resize(width,height,resources.displayMetrics.densityDpi);display?.surface=next.surface
-            imageHandler.post { old?.close() }
+            display?.resize(width,height,resources.displayMetrics.densityDpi)
             bubbleParams?.let { p->p.x=p.x.coerceIn(0,max(0,width-p.width));p.y=p.y.coerceIn(0,max(0,height-p.height));bubble?.let { windows.updateViewLayout(it,p) } }
-            if(retryFirst){
+            if(retryFirst || continuous){
                 drop=oldDrop;copying=oldCopy;asking=oldAsk
                 requestCapture()
             }else{showBubble();scheduleNext()}
@@ -317,22 +444,22 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         if(stopped || awaiting || hidden) return
         bubble?.let {
             it.visibility=View.VISIBLE
-            it.text=if(busy) "…" else ""
-            it.contentDescription=if(busy)"번역 중 · 눌러서 취소" else "화면 번역 플로팅 버튼"
+            it.text=if(continuous) "Ⅱ" else if(busy) "…" else ""
+            it.contentDescription=if(continuous)"전체 번역 중 · 눌러서 일시정지" else if(busy)"번역 중 · 눌러서 취소" else "화면 번역 플로팅 버튼"
             reveal()
             return
         }
         val size=dp(prefs.getInt("bubbleSize",56).coerceIn(40,88))
         val view=TextView(this).apply {
-            text="";textSize=23f;gravity=Gravity.CENTER;setTextColor(Color.WHITE)
+            text=if(continuous)"Ⅱ" else "";textSize=23f;gravity=Gravity.CENTER;setTextColor(Color.WHITE)
             background=bubbleArt(this@CaptureService)
-            alpha=prefs.getInt("bubbleAlpha",90).coerceIn(25,100)/100f;contentDescription="화면 번역 플로팅 버튼"
+            alpha=prefs.getInt("bubbleAlpha",90).coerceIn(25,100)/100f;contentDescription=if(continuous)"전체 번역 중 · 눌러서 일시정지" else "화면 번역 플로팅 버튼"
         }
         val p=params(size,size).apply { x=prefs.getInt("bubbleX",captureWidth-size).coerceIn(0,max(0,captureWidth-size));y=prefs.getInt("bubbleY",dp(270)).coerceIn(0,max(0,captureHeight-size)) }
         val gestures=GestureDetector(this,object: GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent)=true
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                if(busy)pauseCapture(true) else action(prefs.getInt("tap",2))
+                if(continuous || busy)pauseCapture(true) else action(prefs.getInt("tap",2))
                 return true
             }
             override fun onDoubleTap(e: MotionEvent): Boolean { action(prefs.getInt("double",9));return true }
@@ -460,7 +587,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
 
     private fun showMenu() {
         if(stopped)return
-        pauseCapture(true,clearResults=false)
+        pauseCapture(true,clearResults=continuous)
         val menu=FloatingMenu(this){index->
             removeMenu()
             if(index!=-1 && index!=4)removeResults()
@@ -470,7 +597,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         windows.addView(menu,params(-1,-1))
     }
 
-    private fun requestCapture() {
+    private fun requestCapture(afterConsent:Boolean=false) {
         if(busy || stopped || awaiting)return
         if(projection==null){
             val key=consent.begin()?:return
@@ -484,7 +611,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             }
             return
         }
-        if(automatic && startedAt==0L){
+        if(automatic && !continuous && startedAt==0L){
             startedAt=SystemClock.elapsedRealtime()
             changedAt=startedAt
             val minutes=if(selected==null)prefs.getInt("globalMinutes",30) else prefs.getInt("areaMinutes",30)
@@ -493,10 +620,14 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         processingFrame=false
         main.removeCallbacks(showProgress)
         busy=true;main.removeCallbacks(repeat);removeResults();removeMenu();bubble?.visibility=View.GONE
-        // Drain frames containing our old overlay, then wait for the compositor to remove it.
-        pending.set(false)
-        val token=session.current()
-        main.postDelayed({ if(!stopped && session.accepts(token)) { pending.set(true);main.postDelayed(timeout,5000) } },250)
+        session.invalidate()
+        detachReader()
+        watch=null
+        refreshing=false
+        refreshDelay.reset()
+        recovery.begin()
+        main.removeCallbacks(arm)
+        main.postDelayed(arm,if(afterConsent) 400L else 150L)
     }
     private fun profile(): CaptureProfile {
         val source=prefs.getString("source","auto")!!
@@ -512,7 +643,11 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     private fun cancelFrame() {
         session.invalidate()
         engine.cancelPending()
-        pending.set(false);busy=false;processingFrame=false
+        main.removeCallbacks(arm)
+        recovery.cancel()
+        detachReader()
+        watch=null;refreshing=false;refreshDelay.reset()
+        busy=false;processingFrame=false
         activeProfile=null;previousPixels=null;previousBlocks=null
         main.removeCallbacks(showProgress);main.removeCallbacks(repeat);main.removeCallbacks(timeout)
         subtitles.reset()
@@ -535,7 +670,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         consent.cancel()
         cancelFrame()
         asking=false;startedAt=0L;main.removeCallbacks(autoStop)
-        drop=null;copying=false;automatic=false
+        drop=null;copying=false;automatic=false;continuous=false;lastError=null
         lastSaved=""
         if(clearResults) removeResults()
         removeSelection();removeMenu()
@@ -556,7 +691,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         val script=requested.script
         // Settings can change on a worker before Android delivers the preferences listener.
         fun current(): Boolean {
-            if(stopped || !session.accepts(token))return false
+            if(stopped || refreshing || !session.accepts(token))return false
             if(requested==profile())return true
             invalidateTranslation()
             return false
@@ -566,7 +701,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         val copyMode=copying;copying=false
         val ask=asking;asking=false
         val localAi=ModelStore.selected(this)!=null
-        if(localAi && !ask && !copyMode)main.postDelayed(showProgress,700)
+        if(localAi && !continuous && !ask && !copyMode)main.postDelayed(showProgress,700)
         if(ask || copyMode || point!=null){
             val word=point!=null && requested.words
             val width=bitmap.width;val height=bitmap.height
@@ -681,6 +816,8 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
     }
     private fun displayResults(blocks: List<TranslationBlock>,width: Int,height: Int) {
         busy=false
+        processingFrame=false
+        lastError=null
         if(automatic && selected!=null && subtitles.hide(blocks.joinToString("\n"){it.original},SystemClock.elapsedRealtime(),prefs.getInt("areaHideSeconds",5))){
             showBubble();scheduleNext();return
         }
@@ -689,9 +826,9 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
             val view=ResultOverlayView(this,captureWidth,captureHeight).apply { this.blocks=blocks;imageWidth=width;imageHeight=height
                 autoArea=automatic && selected!=null
                 samples=blocks.map{b->previousPixels?.sample(b.bounds.left,b.bounds.top)}
-                if(automatic && selected==null)alpha=prefs.getInt("globalOpacity",100).coerceIn(10,100)/100f
+                if(automatic && !continuous && selected==null)alpha=prefs.getInt("globalOpacity",100).coerceIn(10,100)/100f
                 if(autoArea && !prefs.getBoolean("areaHideRect",false))outline=selected
-                if(automatic && !autoArea && prefs.getBoolean("globalFlash",true) && SystemClock.elapsedRealtime()-changedAt<250)flash()
+                if(automatic && !continuous && !autoArea && prefs.getBoolean("globalFlash",true) && SystemClock.elapsedRealtime()-changedAt<250)flash()
             }
             if(!automatic){
                 val gestures=GestureDetector(this,object:GestureDetector.SimpleOnGestureListener(){
@@ -719,6 +856,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     prefs.edit().putBoolean("resultHelp",true).apply()
                 }
             }
+            if(continuous)watch?.present(SystemClock.elapsedRealtime())
             resultView=view;windows.addView(view,params(-1,-1,!automatic))
             if(!automatic){
                 val bar=LinearLayout(this)
@@ -736,12 +874,26 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
                     windows.addView(bar,params(-2,-2).apply{gravity=Gravity.TOP or Gravity.END;y=dp(55);x=dp(10)})
                 }
             }
-            bubble?.let{b->bubbleParams?.let{bp->remove(b);windows.addView(b,bp)}}
+            if(!continuous)bubble?.let{b->bubbleParams?.let{bp->remove(b);windows.addView(b,bp)}}
         }
         showBubble();scheduleNext()
     }
-    private fun scheduleNext() { main.removeCallbacks(repeat);if(automatic && !stopped) main.postDelayed(repeat,prefs.getInt("interval",3).coerceIn(2,15)*1000L) }
+    private fun scheduleNext() {
+        main.removeCallbacks(repeat)
+        if(!automatic || stopped)return
+        if(continuous){
+            if(watch==null)main.postDelayed(repeat,320)
+        }else main.postDelayed(repeat,prefs.getInt("interval",3).coerceIn(2,15)*1000L)
+    }
     private fun finishFailure(message: String) {
+        if(continuous && watch!=null){
+            busy=false
+            processingFrame=false
+            showBubble()
+            if(message!=lastError)toast(message)
+            lastError=message
+            return
+        }
         val repeating=automatic
         pauseCapture(true)
         toast(if(repeating)"자동 번역 중지 · $message" else message)
@@ -759,7 +911,7 @@ class CaptureService: Service(),android.hardware.SensorEventListener {
         stopSelf()
     }
     override fun onDestroy() {
-        stopped=true;consent.cancel();setRunning(false);pending.set(false);session.invalidate();main.removeCallbacksAndMessages(null)
+        stopped=true;consent.cancel();setRunning(false);watch=null;session.invalidate();main.removeCallbacksAndMessages(null)
         prefs.unregisterOnSharedPreferenceChangeListener(settingsChanged)
         engine.cancelPending()
         speech?.shutdown();speech=null

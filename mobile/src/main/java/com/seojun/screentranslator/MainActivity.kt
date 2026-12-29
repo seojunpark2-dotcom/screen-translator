@@ -161,7 +161,11 @@ class MainActivity : Activity() {
             "도움말"->AlertDialog.Builder(this).setTitle(name)
                 .setItems(arrayOf("화면 번역 사용법","텍스트 번역","채팅 번역","사진 번역","번역 기록","오프라인 언어팩","고급 설정")){_,i->
                     when(i){
-                        0->AlertDialog.Builder(this).setMessage("시작을 누른 후 플로팅 버튼을 탭해 작업을 고르세요. 화면 캡처가 필요할 때 Android에서 공유를 승인하세요. 버튼을 글자 위로 끌면 해당 부분이 번역됩니다. 종료하려면 홈에서 중지를 누르세요.").setPositiveButton("확인",null).show()
+                        0->AlertDialog.Builder(this).setMessage(
+                            "홈에서 ‘전체 번역’을 누르거나 ‘시작’을 누른 뒤 플로팅 메뉴에서 ‘전체 번역’을 선택하세요. Android가 화면 공유를 요청하면 허용하세요.\n\n"+
+                            "연속 번역 중에는 스크롤하거나 페이지를 넘기면 자동으로 다시 번역합니다. 플로팅 버튼을 한 번 누르면 일시정지합니다. 화면 공유를 끝내려면 알림에서 ‘종료’를 누르세요.\n\n"+
+                            "한 번만 번역하려면 홈의 ‘전체 번역’ 카드에서 톱니바퀴를 누르고 ‘연속 번역’을 끄세요. 특정 문장만 번역하려면 플로팅 버튼을 글자 위로 끌어 놓으세요."
+                        ).setPositiveButton("확인",null).show()
                         else->route(listOf("","텍스트","채팅 번역","사진","기록","오프라인 언어팩","고급 설정")[i])
                     }
                 }.show()

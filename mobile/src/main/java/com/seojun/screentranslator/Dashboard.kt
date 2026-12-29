@@ -134,8 +134,8 @@ internal class Dashboard(
         addView(pic(R.drawable.ref_swap,ink,14).apply{contentDescription="Swap languages";on{route("교환")}},slot(48,48))
         addView(lang(target,"목표 언어"),slot(0,52,weight=1f))
     }
-    private val explanations=listOf(
-        "한 번의 탭으로 전체 화면 콘텐츠를 즉시 번역",
+    private val explanations get()=listOf(
+        if(prefs.getBoolean("fullContinuous",true)) "화면이 바뀔 때마다 자동으로 번역" else "현재 화면을 한 번만 번역",
         "선택한 콘텐츠의 정확한 번역을 위해 특정 화면 영역 선택",
         "자동 글로벌 번역: 화면의 텍스트를 즉시 번역합니다. 만화, 소설 및 모든 전체 화면 콘텐츠에 적합합니다.",
         "자동으로 화면의 일부를 번역하여 영화 및 게임 자막에 특히 적합합니다.",
@@ -231,9 +231,18 @@ internal class Dashboard(
         for(i in 0..4 step 2)parent.addView(row().apply{
             for(j in i..i+1)addView(col().apply{
                 background=bg(card,12);setPadding(dp(16),dp(16),dp(16),dp(16));gravity=Gravity.TOP
-                addView(pic(draws[j],Color.WHITE,10).apply{background=bg(Color.parseColor(fills[j]),12)},slot(40,40))
-                addView(pair(HomeRules.cards[j],explanations[j],16),slot(top=12))
-                on{when(j){1,5->demo(HomeRules.cards[j]);4->route("사진");else->route(HomeRules.cards[j])}}
+                val icon=pic(draws[j],Color.WHITE,10).apply{background=bg(Color.parseColor(fills[j]),12)}
+                if(j==0) addView(row().apply{
+                    gravity=Gravity.TOP
+                    addView(icon,slot(40,40))
+                    addView(View(a),slot(0,0,weight=1f))
+                    addView(pic(R.drawable.ref_settings,icons,12).apply{
+                        contentDescription="전체 번역 설정"
+                        on{route(HomeRules.cards[0])}
+                    },slot(48,48))
+                },slot()) else addView(icon,slot(40,40))
+                addView(pair(HomeRules.cards[j],explanations[j],16),slot(top=if(j==0)4 else 12))
+                on{when(j){0->route("실행0");1,5->demo(HomeRules.cards[j]);4->route("사진");else->route(HomeRules.cards[j])}}
             },slot(0,-1,gap=(j-i)*14,weight=1f))
         },slot(top=20))
         return badge

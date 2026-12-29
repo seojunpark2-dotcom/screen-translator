@@ -69,6 +69,11 @@ class ResultOverlayView(
     }
     private val hitBoxes=mutableListOf<Pair<RectF,TranslationBlock>>()
     fun blockAt(x:Float,y:Float)=hitBoxes.lastOrNull{it.first.contains(x,y)}?.second
+    fun drawnRegions(): List<PixelRegion> = hitBoxes.map { (box, _) ->
+        // Include anti-aliased edges when identifying the first composite of this window.
+        PixelRegion(box.left.toInt()+screenOrigin[0]-3,box.top.toInt()+screenOrigin[1]-3,
+            box.right.toInt()+screenOrigin[0]+4,box.bottom.toInt()+screenOrigin[1]+4)
+    }
     override fun onDraw(canvas: Canvas) {
         hitBoxes.clear()
         // MediaProjection includes the system bars. The overlay window may exclude them.
