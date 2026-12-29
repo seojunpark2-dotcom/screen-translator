@@ -38,6 +38,9 @@ class ReaderActivity : Activity() {
     private var session = 0
     private lateinit var engine: TranslationEngine
     override fun onCreate(state: Bundle?) {
+        val night = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        if (getSharedPreferences("settings",MODE_PRIVATE).getBoolean("dark", night == android.content.res.Configuration.UI_MODE_NIGHT_YES))
+            setTheme(R.style.AppThemeDark)
         super.onCreate(state)
         engine=TranslationEngine(this)
         val layout=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
@@ -51,6 +54,11 @@ class ReaderActivity : Activity() {
         val bar=LinearLayout(this)
         val result=TextView(this).apply { setTextIsSelectable(true); textSize=17f; setPadding(24,12,24,12) }
         val panel=ScrollView(this).apply { addView(result); visibility=android.view.View.GONE }
+        val imageAction = Button(this).apply {
+            text = "이미지 번역"
+            minimumWidth = 0
+            minWidth = 0
+        }
         web=WebView(this).apply {
             settings.allowFileAccess=false
             settings.allowContentAccess=false
@@ -64,6 +72,16 @@ class ReaderActivity : Activity() {
                 override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest)=request.url.scheme!="https"
                 override fun onPageStarted(view:WebView,url:String,icon:android.graphics.Bitmap?){
                     session++; address.setText(url);panel.visibility=android.view.View.GONE
+                    imageAction.text = "이미지 번역"
+                }
+                override fun onPageFinished(view: WebView, url: String) {
+                    // Detection only. No page pixels are read until the user requests OCR.
+                    val observed = session
+                    val handler = Handler(Looper.getMainLooper()) { message ->
+                        if (observed == session && message.arg1 == 1) imageAction.text = "이미지 번역 ✓"
+                        true
+                    }
+                    view.documentHasImages(handler.obtainMessage())
                 }
             }
         }
@@ -128,17 +146,57 @@ class ReaderActivity : Activity() {
             }
             segment(0)
         }
-        fun request(selection:Boolean){
-            val prefs=getSharedPreferences("settings",MODE_PRIVATE)
-            if(prefs.getBoolean("modelConsent",false))translatePage(selection)
-            else AlertDialog.Builder(this).setMessage("기기 번역을 위해 필요한 Google 언어 모델을 다운로드할까요?")
-                .setNegativeButton("취소",null).setPositiveButton("동의"){_,_->prefs.edit().putBoolean("modelConsent",true).apply();translatePage(selection)}.show()
+        var recognizing = false
+        fun translateImage() {
+            if (recognizing || web.url == null) return
+            val (width, height) = LibraryRules.viewport(web.width, web.height) ?: return
+            val picture = runCatching {
+                android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888).also {
+                    val canvas = android.graphics.Canvas(it)
+                    canvas.scale(width.toFloat() / web.width, height.toFloat() / web.height)
+                    canvas.translate(-web.scrollX.toFloat(), -web.scrollY.toFloat())
+                    web.draw(canvas)
+                }
+            }.getOrElse {
+                Toast.makeText(this, "화면 이미지를 읽을 수 없습니다.", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val token = ++session
+            recognizing = true
+            imageAction.isEnabled = false
+            panel.visibility = android.view.View.VISIBLE
+            result.text = "표시된 이미지에서 글자를 인식하는 중…"
+            panel.scrollTo(0, 0)
+            val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+            fun complete(answer: String) {
+                recognizing = false
+                imageAction.isEnabled = true
+                if (token == session) result.text = answer
+            }
+            engine.recognize(picture, prefs.getString("script", "multi")!!,
+                prefs.getString("source", "auto")!!, prefs.getString("target", "ko")!!,
+                { blocks -> complete(blocks.joinToString("\n") { it.translated }.ifBlank { "인식된 글자가 없습니다." }) },
+                ::complete)
         }
-        action("본문 번역"){request(false)}
-        action("선택 번역"){request(true)}
+        fun request(work: () -> Unit){
+            val prefs=getSharedPreferences("settings",MODE_PRIVATE)
+            if(prefs.getBoolean("modelConsent",false))work()
+            else AlertDialog.Builder(this).setMessage("기기 번역을 위해 필요한 Google 언어 모델을 다운로드할까요?")
+                .setNegativeButton("취소",null).setPositiveButton("동의"){_,_->prefs.edit().putBoolean("modelConsent",true).apply();work()}.show()
+        }
+        action("본문 번역"){request { translatePage(false) }}
+        action("선택 번역"){request { translatePage(true) }}
+        imageAction.setOnClickListener { request(::translateImage) }
+        actions.addView(imageAction, LinearLayout.LayoutParams(0,-2,1f))
         action("결과 닫기"){session++;panel.visibility=android.view.View.GONE}
         layout.addView(actions)
         setContentView(layout)
+        val restored = state?.getString("page") ?: intent.getStringExtra("page")
+        restored?.let(LibraryRules::site)?.let { web.loadUrl(it) }
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("page",web.url)
+        super.onSaveInstanceState(outState)
     }
     @Deprecated("Legacy Android")
     override fun onBackPressed(){if(web.canGoBack()) web.goBack() else finish()}

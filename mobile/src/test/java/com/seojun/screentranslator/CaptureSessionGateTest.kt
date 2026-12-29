@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CaptureSessionGateTest {
+    @Test fun resizeCanOnlyRetryAnUnselectedRequestBeforeRecognition() {
+        val gate = CaptureSessionGate()
+        assertTrue(gate.retryBeforeRecognition(true, false, false))
+        assertFalse(gate.retryBeforeRecognition(true, true, false))
+        assertFalse(gate.retryBeforeRecognition(true, false, true))
+        assertFalse(gate.retryBeforeRecognition(false, false, false))
+    }
     @Test fun resizeCannotExpandRegionalCapture(){
         val gate=CaptureSessionGate()
         assertFalse(gate.repeatAfterResize(true,true))

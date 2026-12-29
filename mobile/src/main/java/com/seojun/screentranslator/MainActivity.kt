@@ -5,7 +5,6 @@ import android.app.*
 import android.content.*
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.*
 import android.provider.Settings
@@ -27,8 +26,6 @@ class MainActivity : Activity() {
     private lateinit var root: LinearLayout
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
-    private lateinit var sourceButton: Button
-    private lateinit var targetButton: Button
     private var speech: TextToSpeech? = null
     private var speechReady = false
     private var source = "auto"
@@ -42,18 +39,24 @@ class MainActivity : Activity() {
     private var lastLanguage = "ko"
     private var draft = ""
     private var image: Bitmap? = null
-    private val green = Color.rgb(16, 185, 129)
-    private val ink get() = if (dark) Color.rgb(232,239,237) else Color.rgb(27,42,37)
-    private val muted get() = if (dark) Color.rgb(168,183,177) else Color.rgb(102,120,113)
-    private val surface get() = if (dark) Color.rgb(27,39,34) else Color.WHITE
+    private val ink get() = if (dark) 0xffeae1db.toInt() else 0xff2d2723.toInt()
+    private val muted get() = if (dark) 0xffaba19a.toInt() else 0xff70635a.toInt()
+    private val surface get() = if (dark) 0xff28231f.toInt() else 0xfffcfaf6.toInt()
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
 
     override fun onCreate(state: Bundle?) {
         prefs = getSharedPreferences("settings", MODE_PRIVATE)
         migrateReview()
-        dark = prefs.getBoolean("dark", false)
+        dark = prefs.getBoolean("dark", resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK == android.content.res.Configuration.UI_MODE_NIGHT_YES)
         setTheme(if (dark) R.style.AppThemeDark else R.style.AppTheme)
         super.onCreate(state)
+        androidx.core.view.WindowCompat.getInsetsController(window,window.decorView).apply {
+            isAppearanceLightStatusBars=!dark
+            isAppearanceLightNavigationBars=!dark
+        }
+        ReviewReminder.restore(this)
+        previous=state?.getString("previous")?:"홈"
+        pendingAction=state?.getInt("action",-1)?:-1
         source = prefs.getString("source", "auto")!!; target = prefs.getString("target", "ko")!!
         draft = state?.getString("draft") ?: ""
         tab=state?.getString("tab")?:"홈"
@@ -62,15 +65,26 @@ class MainActivity : Activity() {
         render()
         if(state==null)handleIncoming(intent)
         if (!prefs.getBoolean("onboarded", false)) {
-            AlertDialog.Builder(this).setTitle("스크린번역 시작하기")
+            AlertDialog.Builder(this).setTitle("스크린번역2 시작하기")
                 .setMessage("다른 앱 위의 플로팅 버튼으로 화면을 번역합니다. 화면 공유는 시작할 때 직접 승인하며, 중지는 알림에서 할 수 있습니다. 이미지와 텍스트는 기기에서 처리됩니다. 번역 모델은 최초 다운로드가 필요합니다.")
                 .setPositiveButton("확인") { _, _ -> prefs.edit().putBoolean("onboarded", true).apply() }.show()
         }
     }
 
-    override fun onSaveInstanceState(outState: Bundle) { outState.putString("tab",tab);outState.putString("draft", draft); super.onSaveInstanceState(outState) }
+    override fun onSaveInstanceState(outState: Bundle) { outState.putString("tab",tab);outState.putString("previous",previous);outState.putInt("action",pendingAction);outState.putString("draft", draft); super.onSaveInstanceState(outState) }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleIncoming(intent) }
     private fun handleIncoming(incoming: Intent) {
+        when(incoming.action){
+            "translator.HOME"->{navigate("홈");return}
+            "translator.SOURCE","translator.TARGET"->{
+                navigate("홈");pickLanguage(incoming.action=="translator.SOURCE");return
+            }
+            "translator.REVIEW"->{navigate("즐겨찾기");return}
+            "translator.PHOTO"->{navigate("사진");return}
+            "translator.AI"->{navigate("AI Assistant");return}
+            "translator.SETTINGS"->{navigate("설정");return}
+            "translator.FULL"->{navigate("전체 번역");return}
+        }
         if(incoming.action=="translator.TEXT"){tab="텍스트";render();return}
         val shared = incoming.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString() ?: incoming.getStringExtra(Intent.EXTRA_TEXT)
         if (shared != null && incoming.action in listOf(Intent.ACTION_PROCESS_TEXT,Intent.ACTION_SEND)) { lastResult=""; draft = shared; tab = "텍스트"; render() }
@@ -81,21 +95,93 @@ class MainActivity : Activity() {
         }
     }
 
-    private val tone get()=if(dark) Color.rgb(1,235,157) else Color.rgb(0,125,88)
-    private val wash get()=if(dark) Color.rgb(20,60,49) else Color.rgb(224,249,240)
+    private val tone get()=if(dark) 0xffd9a473.toInt() else 0xff935a2b.toInt()
+    private val wash get()=if(dark) 0xff5c3a20.toInt() else 0xffeed8c5.toInt()
     private fun icon(id:Int, tint:Int=ink, size:Int=24)=getDrawable(id)!!.mutate().apply {
         setBounds(0,0,dp(size),dp(size));setTint(tint)
     }
-    private fun navigate(name:String){searchText="";tab=name;render()}
+    private var previous = "홈"
+    private var pendingAction = -1
+    private val library by lazy { LibraryTabs(this,dark) }
+    private val wordsPage by lazy { WordBook(this,dark,::route) }
+    private fun navigate(name:String) {
+        if(tab in HomeRules.tabs) previous=tab
+        searchText=""
+        tab=name
+        render()
+    }
     @Deprecated("Framework navigation")
     override fun onBackPressed(){
-        if(tab=="홈"||intent.action==Intent.ACTION_PROCESS_TEXT) finish() else navigate("홈")
+        if(tab=="홈"||intent.action==Intent.ACTION_PROCESS_TEXT) finish()
+        else navigate(HomeRules.parent(tab,previous))
     }
+
+    private fun route(name:String) {
+        when(name){
+            "뒤로"->onBackPressed()
+            "새로고침"->render()
+            "테마 변경"->recreate()
+            "원문 언어"->pickLanguage(true)
+            "목표 언어"->pickLanguage(false)
+            "교환"->{
+                if(busy)return
+                if(source=="auto"){toast("언어를 교환하려면 원본 언어를 선택하세요.");return}
+                val old=source; source=target; target=old; lastResult="";saveLanguages();render()
+            }
+            "복습 시작"->study()
+            "만화 가져오기"->library.importManga()
+            "라이브러리 검색"->library.search()
+            "단어 검색"->wordsPage.search()
+            "학습 통계"->wordsPage.stats()
+            "더보기"->wordsPage.more()
+            "번역 기록","컬렉션"->navigate("기록")
+            "앱 공유"->share("스크린번역2 https://github.com/seojunpark2-dotcom/screen-translator/releases/latest")
+            "버블 디자인"->pickBubble()
+            "오프라인 언어팩"->models()
+            "입력창 번역"->AlertDialog.Builder(this).setTitle(name)
+                .setMessage("다른 앱에서 번역할 글자를 선택한 뒤 텍스트 선택 메뉴의 스크린번역2를 누르세요. 수정 가능한 입력란에서는 번역 후 ‘입력창에 적용’을 선택하세요.")
+                .setPositiveButton("텍스트 번역"){_,_->navigate("텍스트")}.setNegativeButton("닫기",null).show()
+            "도움말"->AlertDialog.Builder(this).setTitle(name)
+                .setItems(arrayOf("화면 번역 사용법","텍스트 번역","채팅 번역","사진 번역","번역 기록","오프라인 언어팩","고급 설정")){_,i->
+                    when(i){
+                        0->AlertDialog.Builder(this).setMessage("시작을 누른 후 플로팅 버튼을 탭해 작업을 고르세요. 화면 캡처가 필요할 때 Android에서 공유를 승인하세요. 버튼을 글자 위로 끌면 해당 부분이 번역됩니다. 종료하려면 홈에서 중지를 누르세요.").setPositiveButton("확인",null).show()
+                        else->route(listOf("","텍스트","채팅 번역","사진","기록","오프라인 언어팩","고급 설정")[i])
+                    }
+                }.show()
+            "번역 엔진"->AlertDialog.Builder(this).setTitle("번역 엔진")
+                .setMessage("화면 번역에는 기기의 ML Kit 언어팩을 사용합니다. AI 번역은 별도 로컬 Ollama 서버와 전송 확인이 필요합니다.")
+                .setPositiveButton("AI 번역 설정"){_,_->navigate("AI 번역 설정")}
+                .setNeutralButton("텍스트 번역"){_,_->navigate("텍스트")}
+                .setNegativeButton("언어팩"){_,_->models()}.show()
+            "시작"->{pendingAction=-1;startCapture()}
+            "화면 번역 종료"->{stopService(Intent(this,CaptureService::class.java));toast("화면 번역을 종료했습니다.")}
+            else->when {
+                name.startsWith("실행")->{
+                    pendingAction=listOf(0,1,3,13,10,5)[name.removePrefix("실행").toInt()]
+                    startCapture()
+                }
+                name.startsWith("발음:")->name.split(":",limit=3).let{if(it.size==3)speak(it[2],it[1])}
+                else->navigate(name)
+            }
+        }
+    }
+
+    private val captureChanged=object:BroadcastReceiver(){
+        override fun onReceive(context:Context,intent:Intent){if(tab=="홈")render()}
+    }
+    override fun onStart(){
+        super.onStart()
+        androidx.core.content.ContextCompat.registerReceiver(this,captureChanged,IntentFilter(CaptureService.STATE),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        if(tab=="홈")render()
+    }
+    override fun onStop(){unregisterReceiver(captureChanged);super.onStop()}
+
     private fun box(color: Int = surface, radius: Int = 18) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     private fun label(value: String, size: Float = 16f, color: Int = ink) = TextView(this).apply { text = value; textSize = size; setTextColor(color); setPadding(0, dp(7), 0, dp(7)) }
     private fun button(value: String, primary: Boolean = false, action: () -> Unit) = Button(this).apply {
         text = value; isAllCaps = false; textSize = 15f;stateListAnimator=null;elevation=0f; minHeight = dp(48)
-        setTextColor(if (primary) Color.WHITE else ink); background = box(if (primary) Color.rgb(0,132,94) else surface, 14); minimumWidth=0;minWidth=0;setPadding(dp(5),dp(6),dp(5),dp(6))
+        setTextColor(if (primary) Color.WHITE else ink); background = box(if (primary) 0xff965e30.toInt() else surface, 14); minimumWidth=0;minWidth=0;setPadding(dp(5),dp(6),dp(5),dp(6))
         setOnClickListener { action() }
     }
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -105,36 +191,28 @@ class MainActivity : Activity() {
     
     private fun render() {
         generation++
-        root = column().apply { setBackgroundColor(if(dark) Color.rgb(16,25,21) else Color.rgb(245,248,246)) }
+        val dash=Dashboard(this,dark,::route)
+        val primary=tab in HomeRules.tabs
+        root=column().apply{setBackgroundColor(dash.window)}
         root.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
                 v.setPadding(bars.left,bars.top,bars.right,bars.bottom)
             } else { @Suppress("DEPRECATION") v.setPadding(0,insets.systemWindowInsetTop,0,insets.systemWindowInsetBottom) }
             insets
         }
-        val head = row().apply { setPadding(dp(20),dp(10),dp(20),dp(8)) }
-        head.addView(ImageView(this).apply {
-            setImageResource(R.drawable.brand);background=box(green,12)
-        },LinearLayout.LayoutParams(dp(40),dp(40)).apply{marginEnd=dp(10)})
-        head.cell(label(if(tab=="홈") "스크린번역" else if(tab=="즐겨찾기") "단어장" else tab,21f).apply{setTypeface(null,Typeface.BOLD)})
-        fun headIcon(id:Int,title:String,action:()->Unit){
-            head.addView(ImageButton(this).apply{background=null;setImageDrawable(icon(id));contentDescription=title;setOnClickListener{action()}},dp(44),dp(46))
+        if(tab !in listOf("플로팅 버튼 스타일","간단한 모드 스타일"))
+            root.addView(dash.heading(tab),-1,dp(if(tab=="라이브러리")56 else 60))
+        if(tab in listOf("텍스트","채팅 번역","사진")){
+            root.addView(dash.languages(languageName(source),languageName(target)),LinearLayout.LayoutParams(-1,-2).apply{
+                marginStart=dp(16);marginEnd=dp(16);bottomMargin=dp(12)
+            })
         }
-        headIcon(R.drawable.nav_history,"번역 기록"){navigate("기록")}
-        headIcon(R.drawable.nav_settings,"설정 열기"){navigate("설정")}
-        root.addView(head)
-        val languages = row().apply { setPadding(dp(16),0,dp(16),dp(6)) }
-        sourceButton = button(languageName(source)) { pickLanguage(true) }
-        targetButton = button(languageName(target)) { pickLanguage(false) }
-        languages.cell(sourceButton); languages.cell(button("⇄") {
-            if (busy) return@button
-            if (source == "auto") { toast("언어를 교환하려면 원본 언어를 선택하세요."); return@button }
-            val old=source; source=target; target=old; lastResult="";saveLanguages(); render()
-        },0.35f); languages.cell(targetButton); if(tab !in listOf("기록","즐겨찾기"))root.addView(languages)
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        content=column().apply { setPadding(dp(20),dp(12),dp(20),dp(12)) }
-        scroll.addView(content); root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
+        val frame=FrameLayout(this)
+        val scroll=ScrollView(this).apply{isFillViewport=true;isVerticalScrollBarEnabled=false}
+        content=column().apply{setPadding(dp(16),dp(4),dp(16),dp(if(tab in listOf("홈","즐겨찾기","라이브러리"))90 else 20))}
+        scroll.addView(content);frame.addView(scroll,-1,-1)
+        root.addView(frame,LinearLayout.LayoutParams(-1,0,1f))
         status=label(if(busy) "처리 중… 모델이 없으면 다운로드에 시간이 걸릴 수 있습니다." else "",13f,muted)
         status.visibility=if(busy) View.VISIBLE else View.GONE
         status.addTextChangedListener(object:android.text.TextWatcher{
@@ -143,18 +221,68 @@ class MainActivity : Activity() {
             override fun afterTextChanged(s:android.text.Editable?)=Unit
         })
         content.item(status)
-        when(tab) { "홈" -> home(); "텍스트","채팅 번역" -> textPage(); "사진" -> imagePage(); "기록" -> historyPage(false); "즐겨찾기" -> historyPage(true); "설정" -> settingsPage() }
-        val nav=row().apply { setPadding(dp(6),dp(5),dp(6),dp(5)); setBackgroundColor(surface) }
-        listOf("홈" to R.drawable.nav_home,"텍스트" to R.drawable.nav_text,"사진" to R.drawable.nav_photo,"단어장" to R.drawable.nav_word,"설정" to R.drawable.nav_settings).forEach { (name,res) ->
-            val dest=if(name=="단어장") "즐겨찾기" else name
-            val tint=if(tab==dest) tone else muted
-            nav.cell(button(name){navigate(dest)}.apply{
-                textSize=12f;gravity=Gravity.CENTER;setTextColor(tint);isSelected=tab==dest
-                setCompoundDrawables(null,icon(res,tint,23),null,null);compoundDrawablePadding=dp(3)
-                if(isSelected) background=box(wash,18)
+        when(tab) {
+            "홈" -> {
+                val badge=dash.home(content,languageName(source),languageName(target),source)
+                val token=generation
+                io.execute{
+                    val schedule=getSharedPreferences("review",MODE_PRIVATE)
+                    val queue=DailyReview(schedule, prefs.getInt("dailyLimit", 10))
+                    val count=history.readableDatabase.rawQuery("SELECT id FROM history WHERE favorite=1",null).use{c->
+                        var total=0
+                        while(c.moveToNext())if(queue.take(c.getLong(0)))total++
+                        total
+                    }
+                    runOnUiThread{ if(!isDestroyed && token==generation && count>0){
+                        badge.text=if(count>99)"99+" else count.toString();badge.visibility=View.VISIBLE
+                    }}
+                }
+            }
+            "라이브러리"->library.library(content)
+            "탐색"->library.explore(content)
+            "텍스트","채팅 번역" -> textPage()
+            "AI Assistant"->assistantPage()
+            "사진" -> imagePage()
+            "기록" -> historyPage(false)
+            "즐겨찾기"->wordsPage.show(content)
+            "단어장 관리"->historyPage(true)
+            "고급 설정" -> settingsPage()
+            in HomeRules.cards->ToolPanels(this,dark,::route).show(tab,content)
+            else -> SettingsPanels(this,dark,::route).show(tab,content)
+        }
+        if(tab=="홈"||tab=="라이브러리"||tab=="즐겨찾기"){
+            val lib=tab=="라이브러리"
+            val fab=if(tab=="즐겨찾기")button("복습 시작",true){study()}.apply{
+                background=box(dash.accent,32);setCompoundDrawables(icon(R.drawable.ref_review,Color.WHITE),null,null,null)
+                setPadding(dp(14),0,dp(14),0)
+            }else dash.floating(lib,CaptureService.running)
+            frame.addView(fab,FrameLayout.LayoutParams(dp(when{lib->56;tab=="즐겨찾기"->138;CaptureService.running->60;else->99}),dp(56),Gravity.END or Gravity.BOTTOM).apply{
+                marginEnd=dp(18);bottomMargin=dp(if(lib)36 else 26)
             })
         }
-        root.addView(nav); setContentView(root); root.requestApplyInsets()
+        if(primary)root.addView(dash.navigation(tab),-1,dp(70))
+        setContentView(root);root.requestApplyInsets()
+    }
+
+    private fun assistantPage(){
+        content.addView(View(this),LinearLayout.LayoutParams(-1,0,1f))
+        dialogue.forEach{(question,answer)->
+            content.item(label(question,16f,tone));content.item(label(answer,16f).apply{setTextIsSelectable(true)})
+        }
+        val input=EditText(this).apply{
+            hint="무엇이든 물어보세요";setHintTextColor(muted);textSize=16f;setTextColor(ink);maxLines=5
+            background=null
+        }
+        content.addView(row().apply{
+            background=box(surface,28)
+            addView(button(""){chooseImage()}.apply{
+                contentDescription="사진";background=null;setCompoundDrawables(icon(R.drawable.nav_photo),null,null,null)
+            },dp(48),dp(52))
+            cell(input)
+            addView(button("↑"){askAi(input.text.toString(),chat=true)}.apply{
+                contentDescription="보내기";textSize=22f;background=box(wash,26)
+            },dp(48),dp(48))
+        },-1,-2)
     }
 
     private fun saveWord(word:String,meaning:String,language:String){
@@ -187,10 +315,15 @@ class MainActivity : Activity() {
     private fun quiz(spelling:Boolean){
         val token=generation
         io.execute{
-            val rows=history.list(true,null).distinctBy{it.original.lowercase()}.shuffled()
+            val all=history.list(true,null).distinctBy{it.original.lowercase()}.shuffled()
+            val queue=DailyReview(getSharedPreferences("review",MODE_PRIVATE),prefs.getInt("dailyLimit",10))
+            val rows=all.filter{queue.takeQuiz(it.id)}
             runOnUiThread{
                 if(isDestroyed || token!=generation)return@runOnUiThread
-                if(rows.isEmpty()){toast("단어장에 번역을 저장한 뒤 시작하세요.");return@runOnUiThread}
+                if(rows.isEmpty()){
+                    toast(if(all.isEmpty())"단어장에 번역을 저장한 뒤 시작하세요." else "오늘 새 단어 학습을 마쳤습니다.")
+                    return@runOnUiThread
+                }
                 val count=minOf(rows.size,10)
                 var points=0
                 fun ask(idx:Int){
@@ -204,7 +337,7 @@ class MainActivity : Activity() {
                             .setPositiveButton(if(idx+1==count)"결과 보기" else "다음"){_,_->ask(idx+1)}.show()
                     }
                     val dialog=AlertDialog.Builder(this).setTitle("${idx+1} / $count   "+right.translated).setNegativeButton("종료",null)
-                    val options=(rows.filter{it.translated!=right.translated}.shuffled().take(3)+right).map{it.original}.shuffled()
+                    val options=(all.filter{it.translated!=right.translated}.shuffled().take(3)+right).map{it.original}.shuffled()
                     if(spelling||options.size==1){
                         val answer=EditText(this).apply{hint="철자를 입력하세요"}
                         dialog.setView(answer).setPositiveButton("정답 확인"){_,_->check(answer.text.toString())}
@@ -254,13 +387,7 @@ class MainActivity : Activity() {
     }
     private fun grade(id:Long,correct:Boolean){
         val schedule=getSharedPreferences("review",MODE_PRIVATE)
-        if(!correct){
-            schedule.edit().remove("count_"+id).remove("due_"+id).apply()
-        }else{
-            val streak=schedule.getInt("count_"+id,0)+1
-            schedule.edit().putInt("count_"+id,streak)
-                .putLong("due_"+id,ReviewTime.next(streak,System.currentTimeMillis())).apply()
-        }
+        DailyReview.grade(schedule, id, correct)
     }
     private fun study() {
         val schedule=getSharedPreferences("review",MODE_PRIVATE)
@@ -269,8 +396,8 @@ class MainActivity : Activity() {
             val all=history.list(true, null)
             runOnUiThread {
                 if(isDestroyed || token!=generation)return@runOnUiThread
-                val now=System.currentTimeMillis()
-                val due=all.filter{ReviewTime.due(schedule.getLong("due_"+it.id,0L),now)}.shuffled().toMutableList()
+                val queue=DailyReview(schedule, prefs.getInt("dailyLimit", 10))
+                val due=all.filter{queue.take(it.id)}.shuffled().toMutableList()
                 if(due.isEmpty()){
                     toast(if(all.isEmpty()) "번역 기록에서 별표를 눌러 단어를 저장하세요." else "복습을 마쳤습니다.")
                     return@runOnUiThread
@@ -280,9 +407,11 @@ class MainActivity : Activity() {
                     val entry=due[index]
                     AlertDialog.Builder(this).setTitle("단어장   ${index+1} / ${due.size}")
                         .setMessage(entry.original)
-                        .setNeutralButton("닫기",null)
+                        .setNeutralButton("닫기"){_,_->render()}
+                        .setOnCancelListener { render() }
                         .setPositiveButton("뜻 확인"){_,_->
                             AlertDialog.Builder(this).setTitle(entry.original).setMessage(entry.translated)
+                                .setOnCancelListener { render() }
                                 .setNegativeButton("다시 공부"){_,_->
                                     grade(entry.id,false)
                                     if(due.count{it.id==entry.id}<2)due.add(entry)
@@ -297,44 +426,6 @@ class MainActivity : Activity() {
                 show(0)
             }
         }
-    }
-
-    private fun home() {
-        val hero=column().apply {background=box(surface,22);setPadding(dp(16),dp(14),dp(16),dp(16))}
-        val line=row()
-        val copy=column()
-        copy.addView(label("화면 번역",21f).apply{setTypeface(null,Typeface.BOLD)})
-        copy.addView(label(if(prefs.getBoolean("wordPoint",false))"드래그하여 단어 뜻 확인" else "버블을 글자 위로 드래그하세요",13f,muted))
-        line.cell(copy)
-        line.addView(ImageView(this).apply {
-            setImageDrawable(bubbleArt(this@MainActivity));contentDescription="버블 디자인";setOnClickListener{pickBubble()}
-        },dp(54),dp(54))
-        hero.addView(line)
-        hero.addView(button("플로팅 버튼 시작",true){startCapture()}.apply{
-            setCompoundDrawables(icon(R.drawable.nav_play,Color.WHITE),null,null,null);setPadding(dp(14),0,dp(14),0)
-        },LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(9)})
-        content.item(hero)
-        val grid=column().apply{background=box(surface,22);setPadding(dp(6),dp(9),dp(6),dp(9))}
-        fun tool(name:String,id:Int,action:()->Unit)=button(name,false,action).apply{
-            setCompoundDrawables(null,icon(id,tone,26),null,null)
-            compoundDrawablePadding=dp(6);textSize=13f;gravity=Gravity.CENTER
-            minimumHeight=dp(68)
-        }
-        grid.addView(row().apply{
-            cell(tool("사진 번역",R.drawable.nav_photo){navigate("사진")})
-            cell(tool("만화 번역",R.drawable.nav_book){startActivity(Intent(this@MainActivity,MangaActivity::class.java))})
-            cell(tool("웹 번역",R.drawable.nav_web){startActivity(Intent(this@MainActivity,ReaderActivity::class.java))})
-        })
-        grid.addView(row().apply{
-            cell(tool("채팅 번역",R.drawable.nav_chat){navigate("채팅 번역")})
-            cell(tool("단어장",R.drawable.nav_word){navigate("즐겨찾기")})
-            cell(tool("번역 기록",R.drawable.nav_history){navigate("기록")})
-        })
-        content.item(grid)
-        content.item(button("오프라인 언어팩"){models()}.apply{
-            setCompoundDrawables(icon(R.drawable.nav_download,tone),null,icon(R.drawable.nav_arrow,muted),null)
-            setPadding(dp(16),dp(8),dp(16),dp(8));compoundDrawablePadding=dp(12);gravity=Gravity.CENTER_VERTICAL
-        })
     }
 
     private val dialogue=mutableListOf<Pair<String,String>>()
@@ -352,18 +443,27 @@ class MainActivity : Activity() {
                 "만화 말풍선 번역"->"Translate the comic dialogue (including vertical lines) into $language in reading order. One line per bubble. Only translated text."
                 else->"Translate the provided content into $language. Style: $mode. Output only the translation."
             }
+            val instructions=if(chat) "" else SettingsPanels(this,dark,::route).aiInstructions()
+            val prompt=if(chat)task else task+"\n"+instructions
             val historyForRequest=if(chat) dialogue.takeLast(3) else emptyList()
             val note=if(picture!=null)"선택한 사진" else if(chat)"이번 질문과 직전 ${historyForRequest.size}개 대화" else "입력한 텍스트"
             val server=if(assistant.emulator)"에뮬레이터가 실행 중인 PC" else "기기의 로컬 서버(또는 직접 연결한 ADB 포트)"
+            val disclosure=buildString {
+                append("전송 항목은 ").append(note)
+                if(!chat)append(" 및 저장한 AI 번역 설정과 맞춤 요청")
+                append("입니다.\n").append(server).append("의 Ollama(qwen3.5:4b)로 보냅니다.")
+                if(!chat)append("\n\n함께 보낼 지시문\n").append(instructions)
+                if(text.isNotBlank())append("\n\n입력 내용\n").append(text)
+            }
             AlertDialog.Builder(this).setTitle("AI · $mode")
-                .setMessage("$note 내용을 ${server}의 Ollama(qwen3.5:4b)로 보냅니다. 로컬 모델이 실행 중일 때만 사용할 수 있습니다.\n\n${text.take(140)}")
+                .setMessage(disclosure)
                 .setNegativeButton("취소",null)
                 .setPositiveButton("보내기"){_,_->
                     if(busy)return@setPositiveButton
                     busy=true;status.text="로컬 AI가 처리 중입니다…"
                     val to=target
                     assistant.worker.execute{
-                        val reply=runCatching{assistant.run(task,text,picture,historyForRequest)}
+                        val reply=runCatching{assistant.run(prompt,text,picture,historyForRequest)}
                         runOnUiThread{
                             if(isDestroyed||isFinishing)return@runOnUiThread
                             busy=false;status.text=""
@@ -372,8 +472,8 @@ class MainActivity : Activity() {
                                 val body=label(answer,17f).apply{setTextIsSelectable(true);setPadding(dp(22),dp(12),dp(22),dp(12))}
                                 AlertDialog.Builder(this).setTitle("AI · $mode").setView(ScrollView(this).apply{addView(body)})
                                     .setPositiveButton("확인",null).setNeutralButton("복사"){_,_->copy(answer)}
-                                    .setNegativeButton(if(chat)"새 질문" else "공유"){_,_->if(chat){draft="";navigate("채팅 번역")}else share(answer)}.show()
-                                if(chat && tab=="채팅 번역")render()
+                                    .setNegativeButton(if(chat)"새 질문" else "공유"){_,_->if(chat){draft="";navigate(if(tab=="AI Assistant")tab else "채팅 번역")}else share(answer)}.show()
+                                if(chat && tab in listOf("채팅 번역","AI Assistant"))render()
                             }.onFailure{failure(if(it is java.io.IOException)"로컬 AI에 연결하지 못했습니다. Ollama와 qwen3.5:4b 실행 상태를 확인하세요." else it.message?:"모델 응답을 확인하세요.")}
                         }
                     }
@@ -398,7 +498,7 @@ class MainActivity : Activity() {
                 busy=true; status.text="번역 중… 처음에는 모델을 다운로드합니다."
                 val from=source; val to=target
                 engine.translate(text,from,to,{ translated ->
-                    busy=false; lastOriginal=text; lastResult=translated; lastLanguage=to; saveHistory(text,translated,from,to)
+                    busy=false; lastOriginal=text; lastResult=translated; lastLanguage=to; saveHistory(text,translated,from,to);if(prefs.getBoolean("autoTts",false))speak(translated,to)
                     render()
                 },::failure)
             }
@@ -498,10 +598,11 @@ class MainActivity : Activity() {
             var next=Long.MAX_VALUE
             if(favorites){
                 val schedule=getSharedPreferences("review",MODE_PRIVATE)
+                val queue=DailyReview(schedule, prefs.getInt("dailyLimit", 10), now)
                 history.readableDatabase.rawQuery("SELECT id FROM history WHERE favorite=1",null).use{cursor->
                     while(cursor.moveToNext()){
                         val at=schedule.getLong("due_"+cursor.getLong(0),0L)
-                        if(ReviewTime.due(at,now))due++ else next=minOf(next,at)
+                        if(queue.take(cursor.getLong(0)))due++ else if(at>now)next=minOf(next,at)
                     }
                 }
             }
@@ -561,12 +662,16 @@ class MainActivity : Activity() {
         val btn=button(title+" · "+values[selected]){}
         btn.setOnClickListener{
             AlertDialog.Builder(this).setTitle(title).setSingleChoiceItems(values.toTypedArray(),prefs.getInt(key,default)){d,i->
-                prefs.edit().putInt(key,i).apply();btn.text=title+" · "+values[i];d.dismiss()
+                prefs.edit().putInt(key,i).apply()
+                btn.text=title+" · "+values[i]
+                d.dismiss()
             }.show()
         }
         content.item(btn)
     }
     private fun settingsPage() {
+        content.item(button("텍스트 번역"){navigate("텍스트")})
+        content.item(button("채팅 번역"){navigate("채팅 번역")})
         content.item(button("오프라인 언어팩"){models()})
         content.item(button("화면 번역 종료"){stopService(Intent(this,CaptureService::class.java));toast("화면 번역을 종료했습니다.")})
         content.item(label("번역 엔진: ML Kit 온디바이스",17f))
@@ -582,16 +687,16 @@ class MainActivity : Activity() {
         })
         content.item(label("여러 문자 동시 인식은 더 많은 시간과 메모리가 필요합니다.",13f,muted))
         toggle("번역 기록 저장","saveHistory",true)
-        toggle("다크 모드","dark",false) { recreate() }
+        toggle("다크 모드","dark",dark) { recreate() }
         content.item(button("플로팅 버튼 디자인"){pickBubble()})
         option("플로팅 버튼 고정 위치","edge",listOf("자동","왼쪽","오른쪽"),0)
         toggle("고정된 플로팅 볼","fixedPoint",false)
         option("가장자리로 축소","dockDelay",listOf("사용 안 함","3초","5초","10초","20초"),0)
         content.item(label("빠른 작업",17f,tone))
-        val actions=listOf("전체 번역","영역 선택","메뉴 목록 열기","자동 번역","결과 닫기","화면 복사","채팅 번역","단어 모드 전환")
+        val actions=listOf("전체 번역","영역 선택","메뉴 목록 열기","자동 번역","결과 닫기","화면 복사","채팅 번역","단어 모드 전환","앱 열기","없음 (비활성화)")
         option("한 번 탭","tap",actions,2)
-        option("두 번 탭","double",actions,1)
-        option("길게 누르기","long",actions,0)
+        option("두 번 탭","double",actions,9)
+        option("길게 누르기","long",actions,8)
         toggle("단어 모드","wordPoint",false)
         toggle("드래그한 위치의 문장 번역","dragTranslate",true)
         content.item(label("제스처 컨트롤",17f,tone))
@@ -647,7 +752,7 @@ class MainActivity : Activity() {
         val filter=EditText(this).apply{hint="언어 이름 또는 코드 검색";isSingleLine=true;setTextColor(ink);setHintTextColor(muted);visibility=View.GONE}
         val header=row()
         val panel=column().apply{
-            setBackgroundColor(if(dark)Color.rgb(20,27,24) else Color.rgb(244,244,244))
+            setBackgroundColor(if(dark)0xff1d1a17.toInt() else 0xfff5efeb.toInt())
             setOnApplyWindowInsetsListener{v,i->
                 if(Build.VERSION.SDK_INT>=30){
                     val bars=i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
@@ -766,10 +871,8 @@ class MainActivity : Activity() {
             return
         }
         withModelConsent {
-            // A new consent token is requested for every session, never persisted or reused.
-            val manager=getSystemService(MediaProjectionManager::class.java)
-            val consent=if(Build.VERSION.SDK_INT>=34) manager.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()) else manager.createScreenCaptureIntent()
-            startActivityForResult(consent,1)
+            startService(Intent(this,CaptureService::class.java).setAction("point").putExtra("task",pendingAction))
+            pendingAction=-1
         }
     }
     override fun onRequestPermissionsResult(requestCode: Int,permissions: Array<out String>,grantResults: IntArray) {
@@ -785,7 +888,6 @@ class MainActivity : Activity() {
         }
         if(result!=RESULT_OK || data==null) return
         when(request) {
-            1 -> { stopService(Intent(this,CaptureService::class.java)); startForegroundService(Intent(this,CaptureService::class.java).putExtra("code",result).putExtra("data",data)); moveTaskToBack(true) }
             2 -> data.data?.let(::loadImage)
             20,21 -> data.data?.let{transfer(request,it)}
         }

@@ -45,8 +45,7 @@ class EngineSmokeTest {
         }
         context.deleteDatabase(name)
     }
-    @Test fun testBundledOcrRecognizesSyntheticImageWithoutDownload() {
-        val context=InstrumentationRegistry.getInstrumentation().targetContext
+    @Test fun testBundledOcrRecognizesSyntheticImageWithoutDownload() = withIsolatedSettings { context, _ ->
         val bitmap=Bitmap.createBitmap(800,200,Bitmap.Config.ARGB_8888)
         val canvas=Canvas(bitmap);canvas.drawColor(Color.WHITE)
         canvas.drawText("Hello world",30f,120f,Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.BLACK;textSize=72f })
@@ -59,21 +58,19 @@ class EngineSmokeTest {
         assertTrue(result!!.joinToString(" ") { it.original }.contains("Hello"))
         assertTrue(result!!.all { it.bounds.width()>0 && it.bounds.height()>0 })
     }
-    @Test fun testTranslationRequiresConsentBeforeDownloading() {
-        val context=InstrumentationRegistry.getInstrumentation().targetContext
-        val prefs=context.getSharedPreferences("settings",0)
-        val previous=prefs.getBoolean("modelConsent",false)
-        prefs.edit().putBoolean("modelConsent",false).commit()
+    @Test fun testTranslationRequiresConsentBeforeDownloading() = withIsolatedSettings { context, prefs ->
+        assertFalse(prefs.contains("glossary"))
+        prefs.edit().putBoolean("modelConsent",false).apply()
+        val engine=TranslationEngine(context)
         try {
-            val engine=TranslationEngine(context);val done=CountDownLatch(1)
+            val done=CountDownLatch(1)
             var result: String?=null;var error: String?=null
             engine.translate("Hello world","en","ko",{result=it;done.countDown()},{error=it;done.countDown()})
-            assertTrue(done.await(30,TimeUnit.SECONDS));engine.close()
+            assertTrue(done.await(30,TimeUnit.SECONDS))
             assertNull(result);assertTrue(error?.contains("동의")==true)
-        } finally { prefs.edit().putBoolean("modelConsent",previous).commit() }
+        } finally { engine.close() }
     }
-    @Test fun testTallOcrKeepsPageCoordinatesAndRemovesOverlapDuplicates() {
-        val context=InstrumentationRegistry.getInstrumentation().targetContext
+    @Test fun testTallOcrKeepsPageCoordinatesAndRemovesOverlapDuplicates() = withIsolatedSettings { context, _ ->
         val bitmap=Bitmap.createBitmap(800,3200,Bitmap.Config.ARGB_8888)
         val canvas=Canvas(bitmap);canvas.drawColor(Color.WHITE)
         val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.BLACK;textSize=72f }

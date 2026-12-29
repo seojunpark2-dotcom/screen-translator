@@ -1,5 +1,7 @@
 # Third-party dependencies and notices
 
+Version 0.5.0 also uses the supplied AI toolbar vector and eight site shortcut icons from the same package. The publisher confirmed permission to retain the supplied material for this release. This does not confer any rights on recipients. Linked services, artwork and brands remain the property of their respective owners.
+
 No original APK code, signing keys, server credentials or native libraries were copied into the new app. Version 0.3.0 uses artwork from the user-provided Instant Translate v7.5.00312 APK: vector paths for the launcher and controls, assets/point, and assets/sample_manga with its supplied region metadata. Sample pages are © BubbleRead. All rights reserved. No third-party asset rights are transferred by this package. Local use only; verify rights before redistribution. AndroidX Core 1.13.1 (Apache-2.0) is used for FileProvider. Optional Ollama and the Qwen model run separately and are not included.
 
 | Component | Version | Terms / role |

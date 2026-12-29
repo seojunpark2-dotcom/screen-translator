@@ -61,7 +61,7 @@ class MangaDocument private constructor(
         private const val MAX_DOCUMENT_BYTES = 256L * 1024 * 1024
         private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
 
-        fun open(context: Context, uris: List<Uri>): MangaDocument {
+        fun open(context: Context, uris: List<Uri>, folderImages: Map<Uri, String>? = null): MangaDocument {
             require(uris.isNotEmpty()) { "파일을 선택하세요." }
             fun name(uri: Uri): String = if (uri.scheme == "file") uri.lastPathSegment.orEmpty() else context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                 if (it.moveToFirst()) it.getString(0) else ""
@@ -71,9 +71,14 @@ class MangaDocument private constructor(
                 require(lang=="en"||lang=="ja")
                 return MangaDocument(context,images=List(13){uris.first()})
             }
-            if (uris.size > 1) {
-                require(uris.all { context.contentResolver.getType(it)?.startsWith("image/") == true }) { "여러 파일 선택은 이미지만 지원합니다." }
-                val named = uris.map { it to name(it) }
+            if (uris.size > 1 || folderImages != null) {
+                // Only the directory picker has already filtered MIME types and read names in bulk.
+                val named = if (folderImages != null) {
+                    uris.map { it to folderImages.getValue(it) }
+                } else {
+                    require(uris.all { context.contentResolver.getType(it)?.startsWith("image/") == true }) { "여러 파일 선택은 이미지만 지원합니다." }
+                    uris.map { it to name(it) }
+                }
                 return MangaDocument(context, images = named.sortedWith { a, b -> PageGeometry.pageOrder.compare(a.second, b.second) }.map { it.first })
             }
             val uri = uris.single()

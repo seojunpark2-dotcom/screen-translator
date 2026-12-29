@@ -23,6 +23,11 @@ import java.util.concurrent.TimeUnit
 
 data class TranslationBlock(val original: String, val translated: String, val bounds: Rect)
 
+internal fun readTerms(settings: android.content.SharedPreferences): Map<String, String> {
+    val data = org.json.JSONObject(settings.getString("glossary", "{}") ?: "{}")
+    return data.keys().asSequence().associateWith { data.getString(it) }
+}
+
 /** All ML work is serialized off the UI thread. No input content is sent to a server. */
 class TranslationEngine(context: Context) : AutoCloseable {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -76,12 +81,16 @@ class TranslationEngine(context: Context) : AutoCloseable {
 
     private fun translateNow(text: String, source: String, target: String): String {
         if (text.isBlank()) return ""
-        val actual = if (source == "auto") detect(text) else source
-        if (actual == target) return text
-        cache.get(text, actual, target)?.let { return it }
-        val client = translator(actual, target)
-        prepare(client)
-        return awaitTask(client.translate(text), 90).also { cache.put(text, actual, target, it) }
+        val glossary = Glossary(readTerms(prefs))
+        // Detect the entire sentence once, even if a protected name splits it into fragments.
+        val actual by lazy { if (source == "auto") detect(text) else source }
+        val client by lazy { translator(actual, target).also(::prepare) }
+        return glossary.translate(text) { fragment ->
+            if (closed) throw IllegalStateException("처리가 종료되었습니다.")
+            if (actual == target) fragment
+            else cache.get(fragment, actual, target) ?: awaitTask(client.translate(fragment), 90)
+                .also { cache.put(fragment, actual, target, it) }
+        }
     }
 
     private fun <T> submit(done: (T) -> Unit, failed: (String) -> Unit, action: () -> T) {
@@ -149,7 +158,8 @@ class TranslationEngine(context: Context) : AutoCloseable {
             if (tile !== bitmap) tile.recycle()
         }
         val accepted = mutableListOf<TranslationBlock>()
-        val inferred = if(!raw && source=="auto" && blocks.isNotEmpty()) {
+        val inferLanguage = source=="auto" || prefs.getBoolean("smartLanguage",false)
+        val inferred = if(!raw && inferLanguage && blocks.isNotEmpty()) {
             try{detect(blocks.take(40).joinToString(" "){it.first}.take(700))}catch(_:IllegalArgumentException){null}
         } else null
         for ((text, box) in blocks.sortedByDescending { it.first.length }) {
@@ -160,10 +170,11 @@ class TranslationEngine(context: Context) : AutoCloseable {
                     minOf(prior.bounds.width().toLong() * prior.bounds.height(), box.width().toLong() * box.height()) * 0.65
             }) continue
             if(raw){accepted.add(TranslationBlock(text,"",Rect(box)));continue}
-            val lang=if(source=="auto") {
+            val fallback = if(source == "auto") target else source
+            val lang=if(inferLanguage) {
                 if(text.none { it.isLetter() })target
                 else if(text.length<14 && inferred!=null)inferred
-                else try{ detect(text) }catch(_:IllegalArgumentException){inferred ?: target}
+                else try{ detect(text) }catch(_:IllegalArgumentException){inferred ?: fallback}
             } else source
             accepted.add(TranslationBlock(text, translateNow(text, lang, target), Rect(box)))
         }

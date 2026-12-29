@@ -7,6 +7,8 @@
         <item name="android:windowLightNavigationBar">true</item>
     </style>
     <style name="AppThemeDark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#10B981</item>
     </style>

@@ -103,6 +103,16 @@ class FloatingTools(
             setTextColor(ink);textSize=if(mode==Mode.COPY)16f else 19f
             if(mode!=Mode.COPY)setTypeface(null,Typeface.BOLD)
             if(mode==Mode.PHRASE)gravity=Gravity.CENTER
+            val prefs = context.getSharedPreferences("settings",0)
+            if(mode == Mode.PHRASE && prefs.getInt("displayMode",0) == 0) {
+                val fill = prefs.getInt("simpleBackground",0xff28231f.toInt())
+                panel.background = bg(fill,10)
+                panel.elevation = 0f
+                typeface = Typeface.DEFAULT
+                textSize = prefs.getInt("simpleSize",16).coerceIn(10,36).toFloat()
+                setTextColor(prefs.getInt("simpleForeground",0xffeae1db.toInt()))
+                if(Color.alpha(fill) < 128) setShadowLayer(dp(2).toFloat(),0f,1f,Color.BLACK)
+            }
             setTextIsSelectable(true);setPadding(dp(6),dp(6),dp(6),dp(6))
             maxHeight=dp(120);movementMethod=android.text.method.ScrollingMovementMethod()
         }

@@ -6,6 +6,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.view.Gravity
 import android.widget.*
 import java.util.concurrent.Executors
@@ -33,15 +35,27 @@ class MangaActivity : Activity() {
     private var token = 0
     private var blocks = emptyList<TranslationBlock>()
     private var uris = arrayListOf<String>()
+    private var bookTitle = ""
+    private val fromTab get() = intent.hasExtra("bookId") || intent.hasExtra("importType")
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+    private val dark by lazy {
+        val night = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        prefs.getBoolean("dark", night == android.content.res.Configuration.UI_MODE_NIGHT_YES)
+    }
 
     override fun onCreate(state: Bundle?) {
-        setTheme(if(prefs.getBoolean("dark",false))R.style.AppThemeDark else R.style.AppTheme)
+        setTheme(if (dark) R.style.AppThemeDark else R.style.AppTheme)
         super.onCreate(state)
         engine = TranslationEngine(this)
         render()
         val restored = state?.getStringArrayList("uris")
+        val id = state?.getString("bookId") ?: intent.getStringExtra("bookId")
         if (!restored.isNullOrEmpty()) open(restored.map(Uri::parse), state.getInt("page"))
+        else if (id != null) {
+            val entry = LibraryShelf.read(recent()).firstOrNull { it.id == id }
+            val files = (entry?.uris ?: listOf(id)).map(Uri::parse)
+            open(files, entry?.page ?: 0, entry?.title.orEmpty())
+        } else if (state == null && intent.hasExtra("importType")) choose(intent.getStringExtra("importType"))
     }
 
     private fun dp(n:Int)=(n*resources.displayMetrics.density).toInt()
@@ -50,7 +64,7 @@ class MangaActivity : Activity() {
     private fun button(text: String, action: () -> Unit) = Button(this).apply {
         this.text=text; isAllCaps=false; minWidth=0; minimumWidth=0; textSize=14f
         setPadding(dp(5),dp(8),dp(5),dp(8))
-        setTextColor(if(prefs.getBoolean("dark",false))0xff6bf8ca.toInt() else 0xff006a4f.toInt())
+        setTextColor(if (dark) 0xffd9a473.toInt() else 0xff754317.toInt())
         background=GradientDrawable().apply{setColor(0x2210b981);cornerRadius=dp(14).toFloat()}
         setOnClickListener{action()}
     }
@@ -60,13 +74,7 @@ class MangaActivity : Activity() {
     private fun recent()=JSONArray(shelf.getString("recent","[]"))
     private fun saveBook(){
         if(uris.isEmpty())return
-        val existing=recent()
-        val id=uris.first()
-        val list=JSONArray().put(JSONObject().put("uris",JSONArray(uris)).put("page",page).put("count",pageCount))
-        for(i in 0 until existing.length()){
-            val entry=existing.getJSONObject(i)
-            if(entry.getJSONArray("uris").getString(0)!=id && list.length()<40)list.put(entry)
-        }
+        val list=LibraryShelf.save(recent(), LibraryShelf.Entry(uris, page, pageCount, bookTitle))
         shelf.edit().putString("recent",list.toString()).apply()
     }
     private fun library(root:LinearLayout){
@@ -163,18 +171,61 @@ class MangaActivity : Activity() {
         setContentView(root); root.requestApplyInsets()
     }
 
-    private fun choose() {
+    private fun choose(kind: String? = null) {
+        if (kind == "folder") {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 11)
+            return
+        }
+        val archives = arrayOf("application/zip", "application/x-cbz", "application/vnd.comicbook+zip", "application/octet-stream")
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             type = "*/*"; addCategory(Intent.CATEGORY_OPENABLE)
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "application/pdf", "application/zip", "application/x-cbz", "application/vnd.comicbook+zip", "application/octet-stream"))
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            putExtra(Intent.EXTRA_MIME_TYPES, when (kind) {
+                "archive" -> archives
+                "pdf" -> arrayOf("application/pdf")
+                else -> archives + arrayOf("image/*", "application/pdf")
+            })
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, kind == null || kind == "all")
         }, 10)
     }
 
     @Deprecated("Framework document picker callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != 10 || resultCode != RESULT_OK || data == null) return
+        if (requestCode !in 10..11) return
+        if (resultCode != RESULT_OK || data == null) {
+            if (fromTab && image == null) finish()
+            return
+        }
+        if (requestCode == 11) {
+            val tree = data.data ?: return
+            runCatching { contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            busy = true
+            render()
+            val stamp = ++token
+            io.execute {
+                try {
+                    val id = DocumentsContract.getTreeDocumentId(tree)
+                    val list = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
+                    val files = linkedMapOf<Uri, String>()
+                    val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    contentResolver.query(list, columns, null, null, null)?.use { rows ->
+                        while (rows.moveToNext()) {
+                            if (rows.getString(1)?.startsWith("image/") == true) {
+                                val uri = DocumentsContract.buildDocumentUriUsingTree(tree, rows.getString(0))
+                                files[uri] = rows.getString(2) ?: rows.getString(0)
+                            }
+                        }
+                    }
+                    require(files.isNotEmpty()) { "이 폴더에 지원되는 이미지가 없습니다." }
+                    val folder = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+                    val title = displayName(folder).ifBlank { files.values.first() }
+                    val uris = files.keys.toList()
+                    runOnUiThread { if (!isDestroyed && token == stamp) open(uris, 0, title, files) }
+                } catch (e: Exception) { failed(stamp, e.message ?: "이미지 폴더를 열 수 없습니다.") }
+            }
+            return
+        }
         val selected = data.clipData?.let { clip -> (0 until clip.itemCount).map { clip.getItemAt(it).uri } } ?: listOfNotNull(data.data)
         if (selected.isNotEmpty()) {
             selected.forEach{uri->runCatching{contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)}}
@@ -182,19 +233,27 @@ class MangaActivity : Activity() {
         }
     }
 
-    private fun open(selected: List<Uri>, index: Int) {
+    private fun displayName(uri: Uri): String = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+    }.getOrNull().orEmpty()
+
+    private fun open(selected: List<Uri>, index: Int, title: String = "", folderImages: Map<Uri, String>? = null) {
         busy = true; render()
         val request = ++token
         io.execute {
             try {
-                val next = MangaDocument.open(applicationContext, selected)
+                val name = if (title.isBlank() && selected.first().scheme == "content")
+                    displayName(selected.first()) else title
+                val next = MangaDocument.open(applicationContext, selected, folderImages)
                 val position = index.coerceIn(0, next.count - 1)
                 val bitmap = try { next.page(position) } catch (e: Exception) { next.close(); throw e }
                 document?.close(); document = next
                 val count = next.count
                 runOnUiThread {
                     if (isDestroyed || request != token) { bitmap.recycle(); return@runOnUiThread }
-                    uris = ArrayList(selected.map(Uri::toString)); pageCount = count
+                    uris = ArrayList(selected.map(Uri::toString)); pageCount = count; bookTitle = name
                     show(bitmap, position)
                 }
             } catch (e: Exception) { failed(request, e.message ?: "문서를 열 수 없습니다.") }
@@ -252,6 +311,7 @@ class MangaActivity : Activity() {
     }
 
     private fun closeBook(){
+        if (fromTab) { finish(); return }
         token++;busy=false;blocks=emptyList();uris.clear();pageCount=0;image=null;autoRead=false
         io.execute{document?.close();document=null};render()
     }
@@ -292,7 +352,8 @@ class MangaActivity : Activity() {
     }
 
     override fun onSaveInstanceState(out: Bundle) {
-        out.putStringArrayList("uris", uris); out.putInt("page", page)
+        // The complete URI list is already in the shelf; keep large folders out of Binder.
+        out.putString("bookId", uris.firstOrNull())
         super.onSaveInstanceState(out)
     }
 

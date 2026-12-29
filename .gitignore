@@ -1,4 +1,11 @@
 .gradle/
+.build-cache/
+.android/
+.kotlin/
+.serena/
+docs/work/
+deliverables/
+/SHA256SUMS.txt
 **/build/
 local.properties
 *.jks
